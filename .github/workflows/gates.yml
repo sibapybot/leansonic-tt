@@ -10,6 +10,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 jobs:
   cpu:
@@ -97,6 +98,11 @@ jobs:
           labels=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name] | join(",")')
           echo "labels: $labels"
           case ",$labels," in
-            *,autonomous,*) gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --delete-branch --match-head-commit "$HEAD_SHA" ;;
+            *,autonomous,*)
+              gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --delete-branch --match-head-commit "$HEAD_SHA"
+              # a merge made with GITHUB_TOKEN does not apply "Closes #N": close the PR's issues here
+              for n in $(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json closingIssuesReferences --jq '.closingIssuesReferences[].number'); do
+                gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Done in #$PR (all gates passed, merged automatically)."
+              done ;;
             *) echo "not labeled autonomous: left for a human" ;;
           esac
