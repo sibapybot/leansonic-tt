@@ -53,6 +53,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: check runner settings (repository variables TT_METAL_HOME / LSTT_PYTHON)
+        run: |
+          if [ -z "$TT_METAL_HOME" ] || [ ! -x "$LSTT_PYTHON" ]; then
+            echo "::error::set the repository variables TT_METAL_HOME and LSTT_PYTHON (Settings > Secrets and variables > Actions > Variables); runs created before they were set do not see them: start a new run"
+            exit 1
+          fi
+          "$LSTT_PYTHON" -c "import ttnn, torch, transformers; print('ttnn ok')"
       - name: gate 3 - parity, determinism, serving path, resources (Lean kernel table)
         run: python3 ci/device_lock.py -- "$LSTT_PYTHON" ci/gate3_parity.py --out gate3.json
       - name: gate 4 - ABBA speed vs the base
