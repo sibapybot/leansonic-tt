@@ -68,6 +68,9 @@ jobs:
           git worktree add --detach ../lstt-base origin/${{ github.base_ref }}
           CLAIM=$(python3 -c "import json,os; l=[x['name'] for x in json.load(open(os.environ['GITHUB_EVENT_PATH']))['pull_request']['labels']]; print(next((x.split(':',1)[1] for x in l if x.startswith('perf:')), ''))")
           python3 ci/device_lock.py -- "$LSTT_PYTHON" ci/abba_stat_gate.py ../lstt-base . ${CLAIM:+--claim $CLAIM} --python "$LSTT_PYTHON" --out gate4.json
+      - name: reset the card after a failure (skipped while something else uses it)
+        if: failure()
+        run: python3 ci/reset_device.py
       - name: clean up
         if: always()
         run: git worktree remove --force ../lstt-base 2>/dev/null || true
