@@ -42,7 +42,7 @@ AI に改善させ続けるための **Lean 4 信頼コア＋機械的マージ�
 | Gate 1 | GitHub CPU | `ci/check_lean_axioms.py` | `lake build` 成功、`sorry`・`native_decide`・`axiom` 等なし、全定理の公理が propext / Classical.choice / Quot.sound のみ、生成ファイルが Lean の出力と一致 |
 | Gate 2 | GitHub CPU | `ci/gate2_lint.py` | ruff (F, E9)、全ファイルのコンパイル、カーネルにデバッグ出力なし、カーネルファイルの欠落・未使用なし |
 | Gate 3 | P150A (self-hosted) | `ci/gate3_parity.py` | CPU fp32 参照との top-1 一致率・ロジット PCC、同一入力の再実行がビット一致、サーバ経路 (InklingGenerator) と直接呼び出しがビット一致、走ったプログラムがすべて Lean カーネル表にあり実機の L1 状態が予算内 |
-| Gate 4 | P150A (self-hosted) | `ci/abba_stat_gate.py` | ABBA 交互計測のブートストラップ 95% 区間で、指標ごとの許容幅（decode・prefill 2%、短いプロンプト 10%）を超える有意な退行なし。`perf:<指標>` ラベル付きなら、その指標の 1%（短いプロンプトは 5%）を超える有意な改善 |
+| Gate 4 | P150A (self-hosted) | `ci/abba_stat_gate.py` | ABBA 交互計測のブートストラップ 95% 区間で、指標ごとの許容幅（decode・prefill 2%、短いプロンプト 10%）を超える有意な退行なし。`perf:<指標>` ラベル付きなら、その指標の 1%（短いプロンプトは 5%）を超える有意な改善。12 回の計測で約 7 分 |
 | Gate 5 | GitHub | `.github/workflows/gates.yml` | `autonomous` ラベルの PR は Gate 0-4 通過で自動 squash マージ。`v*` タグでリリース |
 
 自律ループ: Issue に `autonomous` ラベルを付けると `.github/workflows/autonomous.yml` が Claude Code を起動し、
