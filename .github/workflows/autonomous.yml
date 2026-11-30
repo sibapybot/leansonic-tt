@@ -1,0 +1,39 @@
+# The autonomous improvement loop: an issue labeled `autonomous` (or a comment mentioning @claude on it) starts
+# Claude Code, which works in the autonomous zone (see CLAUDE.md) and opens a PR labeled `autonomous`. The PR goes
+# through gates.yml; when every gate passes it is merged without human review.
+# Needs: the Claude GitHub App installed on this repository (PRs it opens trigger gates.yml) and the secret
+# CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`) or ANTHROPIC_API_KEY.
+name: autonomous
+on:
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  id-token: write
+
+jobs:
+  claude:
+    if: >-
+      (github.event_name == 'issues' && github.event.label.name == 'autonomous') ||
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude') &&
+       github.event.comment.user.login == github.repository_owner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          label_trigger: autonomous
+          prompt: |
+            Work on this issue following CLAUDE.md (autonomous zone only; never edit the trust core).
+            Open a pull request with the label `autonomous`, and the label `perf:<metric>` when the change
+            claims a speedup (decode_ms, prefill_tps or short_prefill_s). The PR is merged only if Gates 0-4 pass.

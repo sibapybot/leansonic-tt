@@ -1,0 +1,82 @@
+# Gates 0-5 for every pull request (and main). Gates 0-2 run on GitHub's CPU runners; Gates 3-4 need the
+# Tenstorrent card and run on the self-hosted runner (labels: self-hosted, tenstorrent), never for forks.
+name: gates
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  cpu:
+    name: gates 0-2 (cpu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gate 0 - immutable trust core
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login != github.repository_owner
+        run: python3 ci/check_immutable_core.py origin/${{ github.base_ref }} HEAD
+      - uses: astral-sh/setup-uv@v6
+      - name: install lean (elan)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: spec/.lake
+          key: lake-${{ hashFiles('spec/lean-toolchain', 'spec/lake-manifest.json') }}
+      - name: gate 1 - lean proofs, no escape hatches, generated files up to date
+        run: python3 ci/check_lean_axioms.py
+      - name: gate 2 - lint and kernel checks
+        run: python3 ci/gate2_lint.py
+
+  device:
+    name: gates 3-4 (p150a)
+    needs: cpu
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, tenstorrent]
+    concurrency: tenstorrent-device
+    timeout-minutes: 240
+    env:
+      TT_METAL_HOME: ${{ vars.TT_METAL_HOME }}
+      PYTHONPATH: ${{ vars.TT_METAL_HOME }}
+      LSTT_PYTHON: ${{ vars.LSTT_PYTHON }}
+      TT_LOGGER_LEVEL: warn
+      LOGURU_LEVEL: WARNING
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gate 3 - parity, determinism, serving path, resources (Lean kernel table)
+        run: python3 ci/device_lock.py -- "$LSTT_PYTHON" ci/gate3_parity.py --out gate3.json
+      - name: gate 4 - ABBA speed vs the base
+        if: github.event_name == 'pull_request'
+        run: |
+          git worktree add --detach ../lstt-base origin/${{ github.base_ref }}
+          CLAIM=$(python3 -c "import json,os; l=[x['name'] for x in json.load(open(os.environ['GITHUB_EVENT_PATH']))['pull_request']['labels']]; print(next((x.split(':',1)[1] for x in l if x.startswith('perf:')), ''))")
+          python3 ci/device_lock.py -- "$LSTT_PYTHON" ci/abba_stat_gate.py ../lstt-base . ${CLAIM:+--claim $CLAIM} --python "$LSTT_PYTHON" --out gate4.json
+      - name: clean up
+        if: always()
+        run: git worktree remove --force ../lstt-base 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-reports
+          path: gate*.json
+
+  merge:
+    name: gate 5 - auto-merge autonomous PRs
+    needs: [cpu, device]
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'autonomous')
+    runs-on: ubuntu-latest
+    steps:
+      - name: squash-merge (all gates passed)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh pr merge ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --squash --delete-branch

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+spec/.lake/
+cache/
+generated/
+gate*.json
+ci/bootstrap-audit.json

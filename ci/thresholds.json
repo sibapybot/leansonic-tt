@@ -1,0 +1,17 @@
+{
+ "gate2": {
+  "ruff": "0.14.0"
+ },
+ "gate3": {
+  "decisive_gap": 0.5,
+  "top1_decisive_min": 0.95,
+  "pcc_mean_min": 0.96,
+  "pcc_min_min": 0.75
+ },
+ "gate4": {
+  "rounds": 3,
+  "max_regression": 0.01,
+  "bootstrap": 2000,
+  "seed": 0
+ }
+}

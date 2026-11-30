@@ -1,0 +1,8 @@
+{
+ "continuation_tokens": 32,
+ "prompts": [
+  {"name": "facts-en", "chat": false, "text": "The capital of France is Paris. The capital of Japan is Tokyo. The tallest mountain in the world is"},
+  {"name": "chat-ja", "chat": true, "text": "富士山について、高さと最後に噴火した年を一文で教えてください。"},
+  {"name": "code-py", "chat": false, "text": "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n"}
+ ]
+}

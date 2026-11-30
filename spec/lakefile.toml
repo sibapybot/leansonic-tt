@@ -1,0 +1,11 @@
+name = "LeanSonicTT"
+version = "0.1.0"
+defaultTargets = ["LeanSonicTT", "leansonic-gen"]
+
+[[lean_lib]]
+name = "LeanSonicTT"
+
+[[lean_exe]]
+name = "leansonic-gen"
+root = "LeanSonicTT.Emit"
+supportInterpreter = false
