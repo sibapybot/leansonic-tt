@@ -7,8 +7,10 @@ its own process, in ABBA order per round (A B B A), `rounds` times (ci/threshold
 (temperature, clocks) hits both sides equally. Per metric, the relative change cand/base - 1 is estimated from
 the per-round paired ratios with a percentile bootstrap (95% interval).
 
-Fails when any metric is significantly worse than max_regression (the whole interval beyond it), and, with
---claim, when the claimed metric's interval does not show an improvement (does not exclude zero).
+Fails when any metric is significantly worse than its max_regression (the whole interval beyond it), and, with
+--claim, when the claimed metric's interval does not show an improvement larger than its min_claim. The limits
+are per metric because the noise is: an A/A run (identical code) moved short_prefill_s by ~5% and decode_ms by
+~1% (see the note in ci/thresholds.json).
 """
 import argparse
 import json
@@ -65,10 +67,11 @@ def main():
         worse_lo = lo if lower else -hi
         better_lo = -hi if lower else lo
         res["metrics"][m] = dict(change_mean=sum(ratios[m]) / len(ratios[m]), ci95=[lo, hi])
-        if worse_lo > th["max_regression"]:
-            res["failures"].append(f"{m}: regression {lo:+.2%}..{hi:+.2%} (limit {th['max_regression']:.0%})")
-        if a.claim == m and better_lo <= 0:
-            res["failures"].append(f"{m}: claimed improvement not shown ({lo:+.2%}..{hi:+.2%})")
+        if worse_lo > th["max_regression"][m]:
+            res["failures"].append(f"{m}: regression {lo:+.2%}..{hi:+.2%} (limit {th['max_regression'][m]:.0%})")
+        if a.claim == m and better_lo <= th["min_claim"][m]:
+            res["failures"].append(f"{m}: claimed improvement not shown ({lo:+.2%}..{hi:+.2%}, needs more than "
+                                   f"{th['min_claim'][m]:.0%})")
     json.dump(res, open(a.out, "w"), indent=1)
     for m, v in res["metrics"].items():
         print(f"{m}: {v['change_mean']:+.2%} (95% {v['ci95'][0]:+.2%}..{v['ci95'][1]:+.2%})")

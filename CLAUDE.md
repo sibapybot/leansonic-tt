@@ -28,7 +28,8 @@ Autonomous zone: `leansonic_tt/**`, `kernels/**`, `server.py`, `tools/**`, `docs
   golden sequences; bit-identical repeat runs; the server path equals direct engine calls; every program that
   ran is in the Lean kernel table and the measured L1 state fits the Lean budget.
 - Gate 4 `ci/abba_stat_gate.py` (device): ABBA rounds of `tools/bench.py` against the base; no metric may be
-  significantly slower than 1%; with label `perf:<metric>` the claimed metric must be significantly faster.
+  significantly slower than its limit (2% decode / prefill, 10% short prefill); with label
+  `perf:<metric>` the claimed metric must be significantly faster by more than its min_claim.
 
 ## Workflow for a kernel or engine change
 
