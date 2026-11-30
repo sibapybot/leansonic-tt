@@ -5,6 +5,7 @@
 //          W_k (row 0 = attention weights of query k), W2_k (W_k * rms factor of the output), FD (diag: 1 / rms(h)
 //          at nb, 1 for the blocks)); then per tile: AI_k = W_k T -> CB 16 (without norm weights), XN_k = (W2_k T) * LN_k -> CB 17,
 //          TOUT = FD T -> CB 18 (the block matrix with row nb normalized)
+// phase 3: phase 1 on the core's own tiles (partial -> CB 8, written by the writer), then phase 2 (one program).
 // RT: 0 phase, 1 NT, 2 use_nb, 3 NC1, 4 NQ, 5 use_ln, 6 tout
 #include <stdint.h>
 #include "api/compute/compute_kernel_api.h"
@@ -53,26 +54,28 @@ FORCE_INLINE void mm_to(uint32_t a, uint32_t ai, uint32_t b, uint32_t bi, uint32
     tile_regs_release();
 }
 
+FORCE_INLINE void sum_partials(uint32_t n) {
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < n; ++i) {
+        cb_wait_front(c_P, 1);
+        copy_to_dst(c_P, 0, i == 0 ? 0 : 1);
+        if (i > 0) {
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 0);
+        }
+        cb_pop_front(c_P, 1);
+    }
+    done();
+    pack_to(0, c_G);
+    tile_regs_release();
+}
+
 void kernel_main() {
     const uint32_t phase = get_arg_val<uint32_t>(0), NT = get_arg_val<uint32_t>(1), use_nb = get_arg_val<uint32_t>(2);
     const uint32_t NC1 = get_arg_val<uint32_t>(3), NQ = get_arg_val<uint32_t>(4), use_ln = get_arg_val<uint32_t>(5);
     const uint32_t tout = get_arg_val<uint32_t>(6);
     compute_kernel_hw_startup(c_S, c_X, c_T);
-    if (phase == 2) {
-        tile_regs_acquire();
-        for (uint32_t i = 0; i < NC1; ++i) {
-            cb_wait_front(c_P, 1);
-            copy_to_dst(c_P, 0, i == 0 ? 0 : 1);
-            if (i > 0) {
-                add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
-            }
-            cb_pop_front(c_P, 1);
-        }
-        done();
-        pack_to(0, c_G);
-        tile_regs_release();
-    }
+    if (phase == 2) sum_partials(NC1);
     cb_wait_front(c_S, 1);
     cb_wait_front(c_X, NT);
     cb_wait_front(c_Q, NT);
@@ -97,7 +100,7 @@ void kernel_main() {
     cb_pop_front(c_Q, NT);
     if (use_nb) cb_pop_front(c_N, NT);
     cb_wait_front(c_T, NT);
-    if (phase == 1) {
+    if (phase == 1 || phase == 3) {
         tile_regs_acquire();
         fill_tile_init();
         fill_tile(0, 0.0f);
@@ -107,8 +110,11 @@ void kernel_main() {
         done();
         pack_to(0, c_G);
         tile_regs_release();
-        cb_pop_front(c_T, NT);
-        return;
+        if (phase == 1) {
+            cb_pop_front(c_T, NT);
+            return;
+        }
+        sum_partials(NC1);  // phase 3: all cores' partials (T stays for the outputs)
     }
     const uint32_t nw = 2 * NQ + 1;
     cb_wait_front(c_W, nw);

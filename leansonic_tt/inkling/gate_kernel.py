@@ -117,10 +117,11 @@ class InkGate1:
         bf, f32 = ttnn.bfloat16, ttnn.float32
         cc = _cores(self.coords)
         KT, RT, CPT = self.KT, self.RT, self.CPT
-        self.cbs = [_cbd(cc, 0, KT, bf), _cbd(cc, 1, KT * RT, bf), _cbd(cc, 2, 1, bf), _cbd(cc, 3, KT, bf),
-                    _cbd(cc, 4, RT + 1, f32), _cbd(cc, 5, 2 * RT * CPT, bf), _cbd(cc, 6, CPT, bf), _cbd(cc, 7, CPT, bf),
-                    _cbd(cc, 8, RT + 1, f32), _cbd(cc, 9, 2, bf), _cbd(cc, 10, 2, f32), _cbd(cc, 11, RT, bf),
-                    _cbd(cc, 12, 2, bf), _cbd(cc, 13, 2, f32), _cbd(cc, 16, 2, bf)]
+        G = self.MAXG = 3  # gates per program (call multi): the CBs hold all of them
+        self.cbs = [_cbd(cc, 0, G * KT, bf), _cbd(cc, 1, G * KT * RT, bf), _cbd(cc, 2, 1, bf), _cbd(cc, 3, KT, bf),
+                    _cbd(cc, 4, G * (RT + 1), f32), _cbd(cc, 5, G * 2 * RT * CPT, bf), _cbd(cc, 6, CPT, bf),
+                    _cbd(cc, 7, G * CPT, bf), _cbd(cc, 8, G * (RT + 1), f32), _cbd(cc, 9, 2, bf), _cbd(cc, 10, 2, f32),
+                    _cbd(cc, 11, G * RT, bf), _cbd(cc, 12, 2, bf), _cbd(cc, 13, 2, f32), _cbd(cc, 16, 2, bf)]
         c = ttnn.ComputeConfigDescriptor()
         c.math_fidelity = ttnn.MathFidelity.HiFi4
         c.fp32_dest_acc_en = True
@@ -137,6 +138,15 @@ class InkGate1:
     def __call__(self, h, m, D, FG, kind, out=None, orow=0):
         """out / orow: write row 0 of the result into row orow of out (an L1 tile tensor) instead of self.out[kind]."""
         out = self.out[kind] if out is None else out
+        return self.multi(h, [m], [D], [FG], [out], [orow])[0]
+
+    def multi(self, h, ms, Ds, FGs, outs, orows):
+        """Up to MAXG gates of the same h in one program (one barrier): gate g mixes h with ms[g] (weights Ds[g],
+        FGs[g]) into outs[g] (row orows[g], 0 = whole tiles; written in gate order). The m / D / FG / out tensors of
+        the gates must share their layouts (one accessor each)."""
+        NG = len(ms)
+        assert 1 <= NG <= self.MAXG and len(Ds) == len(FGs) == len(outs) == len(orows) == NG
+        m, D, FG, out = ms[0], Ds[0], FGs[0], outs[0]
         KT, RT, CPT, NC, HT = self.KT, self.RT, self.CPT, self.NC, self.HT
         cores = _cores(self.coords)
         K = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
@@ -152,9 +162,11 @@ class InkGate1:
             t0 = (c % (NC // 2)) * KT
             j0 = c * CPT
             r_rt.append((xy, [h.buffer_address(), m.buffer_address(), D.buffer_address(), FG.buffer_address(),
-                              self.sc.buffer_address(), c, t0, is_m, c * KT, KT, RT, j0, CPT, 2 * HT, HT, NC] + nocxy))
-            c_rt.append((xy, [KT, RT, CPT, fbits(1.0 / self.H), fbits(self.eps)]))
-            w_rt.append((xy, [out.buffer_address(), j0, CPT, RT, self.noc[0].x, self.noc[0].y, orow]))
+                              self.sc.buffer_address(), c, t0, is_m, c * KT, KT, RT, j0, CPT, 2 * HT, HT, NC] + nocxy
+                         + [NG] + [t.buffer_address() for g in range(NG) for t in (ms[g], Ds[g], FGs[g])]))
+            c_rt.append((xy, [KT, RT, CPT, fbits(1.0 / self.H), fbits(self.eps), NG]))
+            w_rt.append((xy, [out.buffer_address(), j0, CPT, RT, self.noc[0].x, self.noc[0].y, orows[0], NG]
+                         + [v for g in range(NG) for v in (outs[g].buffer_address(), orows[g])]))
         sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0),
                 ttnn.SemaphoreDescriptor(id=1, core_ranges=cores, initial_value=0)]
         prog = ttnn.ProgramDescriptor(kernels=[
@@ -164,9 +176,9 @@ class InkGate1:
             K("ink_gate_compute.cpp", [], c_rt, self.ccfg),
         ], semaphores=sems, cbs=self.cbs)
         seen, ins = set(), []
-        for t in (h, m, D, FG, self.sc):
+        for t in [h] + list(ms) + list(Ds) + list(FGs) + [self.sc] + list(outs):
             if id(t) not in seen:
                 seen.add(id(t))
                 ins.append(t)
-        ttnn.generic_op(ins + [out], prog)
-        return out
+        ttnn.generic_op(ins, prog)
+        return outs

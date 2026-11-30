@@ -182,16 +182,13 @@ class Engine(PrefillMixin):
             lm[0, 0, j % k, j] = 1.0
         self.LAG = self.tt(lm)
         # per-step inputs (host writes them before each step)
-        self.X0 = self.tt(torch.zeros(1, 1, 32, H))
-        self.POS_I = ttnn.from_torch(torch.zeros(1, dtype=torch.int32), dtype=ttnn.int32, device=self.dev)
-        self.RING_I = ttnn.from_torch(torch.zeros(1, dtype=torch.int32), dtype=ttnn.int32, device=self.dev)
+        self.X0 = self.tt(torch.zeros(1, 1, 32, H))  # host-embedded input (INKLING_DEVEMB=0 / debugging)
+        # device embedding: token id in row 0, the zero row (id V) in the other 31 (see _embed_table)
+        self.TOK = ttnn.from_torch(torch.full((1, 32), c.vocab_unpadded, dtype=torch.int32), dtype=ttnn.uint32,
+                                   device=self.dev)
         self.D_RING = ttnn.from_torch(torch.zeros(8, dtype=torch.int32), dtype=ttnn.int32, device=self.dev)
         self.D_POSF = ttnn.from_torch(torch.zeros(8, dtype=torch.int32), dtype=ttnn.int32, device=self.dev)
         self.D_PT0 = ttnn.from_torch(torch.zeros(1, 8, dtype=torch.int32), dtype=ttnn.int32, device=self.dev)
-        self.POSF = self.tt(torch.zeros(1, 1, 1, 1), ttnn.float32)
-        self.THR = self.tt(torch.zeros(1, 1, 1, 1), ttnn.float32)  # min(pos, window - 1)
-        self.CF = self.tt(torch.zeros(1, 1, 1, 1), ttnn.float32)  # pos % R (ring slot)
-        self.CW = self.tt(torch.zeros(1, 1, 1, 1), ttnn.float32)  # pos % W
         self.TAU = self.tt(torch.ones(1, 1, 1, 1))
         self.SPARSITY = self.tt(torch.ones(1, 1, 1, c.n_experts), layout=ttnn.ROW_MAJOR_LAYOUT)
         self.kv_shard = ttnn.create_sharded_memory_config(
@@ -380,6 +377,26 @@ class Engine(PrefillMixin):
                                                              name=f"lm_head.{j}", shape=(H, cw))))
         self.embed = self.ck.get_slice("embed.weight")
         self.embed_norm = self.w("embed_norm.weight")
+        self.EMB = self._embed_table() if env("INKLING_DEVEMB", "1") == "1" else None
+
+    def _embed_table(self):
+        """Normalized embeddings (rows as write_inputs computes them, bf16) + a zero row at index V, row major on
+        the device for ttnn.embedding: the decode step then needs only the token id from the host."""
+        c = self.cfg
+        f = f"{self.cache}/embed_normed"
+        dt = ttnn.bfloat16
+        if not has_cache(f, dt):
+            V, H = self.embed.get_shape()
+            assert V >= c.vocab_unpadded
+            V = c.vocab_unpadded
+            t = torch.zeros(1, 1, V + 1, H, dtype=torch.bfloat16)
+            for s in range(0, V, 4096):  # row by row the same arithmetic as write_inputs
+                e = self.embed[s:min(V, s + 4096)].float()
+                e = e * torch.rsqrt(e.square().mean(-1, keepdim=True) + c.eps) * self.embed_norm
+                t[0, 0, s:s + e.shape[0]] = e.to(torch.bfloat16)
+            ttnn.dump_tensor(cache_path(f, dt), ttnn.from_torch(t, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT))
+            del t
+        return ttnn.to_device(ttnn.load_tensor(cache_path(f, dt)), self.dev, memory_config=DRAM)
 
     def _alloc_state(self):
         c = self.cfg
@@ -603,7 +620,9 @@ class Engine(PrefillMixin):
             yk = d["Lk"](k_in, out_mem=omq)
             yv = d["Lv"](v_in, out_mem=omq)
         o0 = 2 * NH * HD
-        sink = self.row(yq, o0 + NH * DR, o0 + NH * DR + NH)  # [1,1,1,NH] / scale (unused with the sink page)
+        sinkp = self.dbg is None and env("INKLING_SINKP", "1") == "1"  # sink logits read from the linear output
+        # [1,1,1,NH] / scale: only without the sink page
+        sink = None if sinkp else self.row(yq, o0 + NH * DR, o0 + NH * DR + NH)
         C = NKV * HD
         if fused:  # column tiles of k / v in the fused output (tile aligned)
             ks, ko, vs, vo = y, nq // 32, y, (nq + nkv) // 32
@@ -624,7 +643,7 @@ class Engine(PrefillMixin):
             self.kvw1_full(k, v, st["kc"], st["vc"], self.D_POSF, self.D_PT0)
         rel = self.mm(r, d["proj"])  # [1,1,NH,R or W]: the relative bias by distance (units of 1 / scale)
         att = self.att_ring if sliding else self.att_full
-        if self.dbg is None and env("INKLING_SINKP", "1") == "1":  # sink logits from their tile of the linear output
+        if sinkp:  # sink logits from their tile of the linear output
             assert (o0 + NH * DR) % 32 == 0
             o = att(q, st["kc"], st["vc"], rel, yq, self.D_POSF, self.D_NPR if sliding else self.D_NPF,
                     sink_page=(o0 + NH * DR) // 32)
@@ -691,8 +710,13 @@ class Engine(PrefillMixin):
                 q_in, k_in, v_in = (xns * 3)[:3] if d["sliding"] else xns
             elif d["sliding"]:  # the three gate outputs in rows 0 / 1 / 2 of one tile: one rms norm, one linear
                 ai = ais[0]
-                for r, kd in enumerate(("attn", "k", "v")):
-                    self.gate(ai, msgs[r], d[f"g_{kd}_d"], d[f"g_{kd}_fg"], kd, out=self.qkv3, orow=r)
+                kds = ("attn", "k", "v")
+                if hasattr(self.gate, "multi") and env("INKLING_GATE3", "1") == "1":  # the three in one program
+                    self.gate.multi(ai, msgs[:3], [d[f"g_{kd}_d"] for kd in kds], [d[f"g_{kd}_fg"] for kd in kds],
+                                    [self.qkv3] * 3, [0, 1, 2])
+                else:
+                    for r, kd in enumerate(kds):
+                        self.gate(ai, msgs[r], d[f"g_{kd}_d"], d[f"g_{kd}_fg"], kd, out=self.qkv3, orow=r)
                 q_in = k_in = v_in = ttnn.rms_norm(self.qkv3, weight=d["ln"], epsilon=c.eps, memory_config=L1)
                 rows = (0, 1, 2)
             else:
@@ -779,6 +803,9 @@ class Engine(PrefillMixin):
         c = self.cfg
         sc = self.step_consts()
         h = self.X0
+        if self.EMB is not None and self.dbg is None:
+            h = ttnn.reshape(ttnn.embedding(self.TOK, self.EMB, layout=ttnn.TILE_LAYOUT, memory_config=DRAM),
+                             (1, 1, 32, c.hidden))
         NB, nb = None, 0
         a = 0
         for _ in range(c.loop_start):
@@ -833,27 +860,39 @@ class Engine(PrefillMixin):
 
     # ------------------------------------------------------------------------------------------------ host side
     def write_inputs(self, token, pos):
+        self.write_token(token)
+        self.write_pos(pos)
+
+    def write_token(self, token):
         c = self.cfg
+        if self.EMB is not None and self.dbg is None:
+            ids = getattr(self, "_tok_host", None)
+            if ids is None:
+                ids = self._tok_host = torch.full((1, 32), c.vocab_unpadded, dtype=torch.int32)
+            ids[0, 0] = token
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(ids, dtype=ttnn.uint32), self.TOK)
+            return
         e = self.embed[token:token + 1].float()
         e = e * torch.rsqrt(e.square().mean(-1, keepdim=True) + c.eps) * self.embed_norm
-        x = torch.zeros(1, 1, 32, c.hidden)
+        # one persistent host buffer: a fresh torch.zeros of this size costs ~2.6 ms per decode step (new pages)
+        x = getattr(self, "_x0_host", None)
+        if x is None:
+            x = self._x0_host = torch.zeros(1, 1, 32, c.hidden)
         x[0, 0, 0] = e[0]
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.X0)
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([pos], dtype=torch.int32), dtype=ttnn.int32),
-                                        self.POS_I)
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([pos % self.R], dtype=torch.int32),
-                                                        dtype=ttnn.int32), self.RING_I)
+
+    def write_pos(self, pos):
+        """Position inputs of a decode step. step() writes them for the next position right after launching the
+        current one (the command queue is in order), so their host cost overlaps the device's step."""
+        c = self.cfg
         for t, v in ((self.D_RING, pos % self.R), (self.D_POSF, pos),
                      (self.D_NPR, self.att_ring.chunks(pos) * self.att_ring.C - 1),
                      (self.D_NPF, self.att_full.chunks(pos) * self.att_full.C - 1)):
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([v] * 8, dtype=torch.int32),
                                                             dtype=ttnn.int32), t)
-        for t, v in ((self.POSF, float(pos)), (self.CF, float(pos % self.R)), (self.CW, float(pos % c.window)),
-                     (self.THR, float(min(pos, c.window - 1)))):
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((1, 1, 1, 1), v), dtype=ttnn.float32,
-                                                            layout=ttnn.TILE_LAYOUT), t)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((1, 1, 1, 1), c.tau(pos)), dtype=ttnn.bfloat16,
                                                         layout=ttnn.TILE_LAYOUT), self.TAU)
+        self.pos_on_dev = pos
 
     def capture(self):
         """Trace every step variant: decode with / without the lm_head, prefill with / without it. All variants
@@ -894,13 +933,17 @@ class Engine(PrefillMixin):
         """Process `token` at position self.pos. Returns (top-64 soft-capped logits, ids) if logits."""
         if self.pos >= self.max_seq:
             raise RuntimeError(f"context full ({self.max_seq} tokens)")
-        self.write_inputs(token, self.pos)
+        self.write_token(token)
+        if getattr(self, "pos_on_dev", None) != self.pos:
+            self.write_pos(self.pos)
         if traced and logits in self.traces:
             tid, out = self.traces[logits]
             ttnn.execute_trace(self.dev, tid, cq_id=0, blocking=False)
         else:
             out = self.forward(logits)
         self.pos += 1
+        if self.pos < self.max_seq:  # the next step's position, queued behind this step (overlaps the device)
+            self.write_pos(self.pos)
         if not logits:
             return None
         return self.read_topk(out)

@@ -6,8 +6,10 @@
 //   W2_k (row 0 = w * r_k), FD (diag (1, .., 1, f)); then the outputs: CB 16 -> AI_k, CB 17 -> XN_k, CB 18 -> TOUT
 //   (page j0 + j of each).
 // CT: accessors PART (L1), OUT_0, OUT_1, OUT_2 (the outputs of queries 0..2), TOUT.
+// phase 3: phase 1's partial write, +1 on semaphore 0 of all nc cores, then phase 2 (G from the compute kernel).
 // RT: 0 phase, 1 part, 2 c, 3 nb, 4 NQ (<= 4), 5 use_ln, 6 tout, 7 inv_H, 8 eps (float bits), 9..12 outputs 0..3
-//     (AI_k without norm weights, else XN_k), 13 tout, 14 j0, 15 NT
+//     (AI_k without norm weights, else XN_k), 13 tout, 14 j0, 15 NT,
+//     16 nc (phase 3), 17.. NoC x, y of the nc cores
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -68,13 +70,19 @@ void kernel_main() {
     const uint32_t phase = get_arg_val<uint32_t>(0);
     Noc noc;
     CircularBuffer cg(8);
-    if (phase == 1) {
+    if (phase == 1 || phase == 3) {
         const auto sP = TensorAccessor(aP, get_arg_val<uint32_t>(1));
         cg.wait_front(1);
         noc.async_write(cg, sP, 4096, {.offset_bytes = 0}, {.page_id = get_arg_val<uint32_t>(2)});
         noc.async_write_barrier();
         cg.pop_front(1);
-        return;
+        if (phase == 1) return;
+        // phase 3: +1 on every core's semaphore 0 (their readers then fetch all partials); unicast from NOC 1.
+        // (The partials are summed by the compute kernel: these RISC-V cores have no FPU, float loops are slow.)
+        const uint32_t nc = get_arg_val<uint32_t>(16), sem = get_semaphore(0);
+        for (uint32_t i = 0; i < nc; ++i)
+            noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(17 + 2 * i), get_arg_val<uint32_t>(18 + 2 * i), sem), 1);
+        noc_async_atomic_barrier();
     }
     const uint32_t nb = get_arg_val<uint32_t>(3), NQ = get_arg_val<uint32_t>(4), use_ln = get_arg_val<uint32_t>(5);
     const uint32_t tout = get_arg_val<uint32_t>(6);

@@ -1,4 +1,6 @@
 // Inkling decode: block attention residual + rms norm of one token (see tsugumi/inkling/ares_kernel.py) — reader.
+// phase 3 = both phases in one program: inputs first (the core's own partial), then the NC1 (= all cores') partials
+// once semaphore 0 says they are written (CB 4 holds 2 x PB tiles).
 // Core: column tiles j0..j0+NT-1 of X (row 0 = the raw state h), NB (rows 0..nb-1 = normalized block states),
 // QT (rows 31, 30, .. = the NQ pre-scaled queries), the 0/1 tile SH[nb] (row 0 -> row nb). Phase 2 also: the NC1
 // float32 Gram partials of phase 1 and the NQ norm weight tiles (all rows = the weights) of the core's columns.
@@ -55,7 +57,19 @@ void kernel_main() {
     cx.push_back(NT);
     cq.push_back(NT);
     if (use_nb) cn.push_back(NT);
-    if (phase == 2 && use_ln) {
+    if (phase == 3) {  // all cores' partials written (semaphore 0 counts the writers) -> CB 4, PB per barrier
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), NC1);
+        constexpr uint32_t PB = 4;
+        for (uint32_t i = 0; i < NC1; i += PB) {
+            const uint32_t m = NC1 - i < PB ? NC1 - i : PB;
+            cp.reserve_back(m);
+            for (uint32_t t = 0; t < m; ++t)
+                noc.async_read(sP, cp, 4096, {.page_id = i + t}, {.offset_bytes = t * 4096});
+            noc.async_read_barrier();
+            cp.push_back(m);
+        }
+    }
+    if (phase >= 2 && use_ln) {
         for (uint32_t j = 0; j < NT; ++j) {  // in the order of use (tile j, query k), one at a time
             for (uint32_t k = 0; k < NQ; ++k) {
                 const auto sL = TensorAccessor(aL, get_arg_val<uint32_t>(5 + k));

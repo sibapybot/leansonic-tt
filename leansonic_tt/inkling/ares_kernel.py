@@ -1,5 +1,5 @@
 """Inkling decode: block attention residual (+ rms norm with weight) of one token in two programs
-(kernels/ink_ar_*.cpp). With T = [blocks (rows 0..nb-1, normalized) | h raw (row nb) | queries (rows 31, 30, ..)]:
+(kernels/ink_ar_*.cpp; by default fused into one program, phase 3). With T = [blocks (rows 0..nb-1, normalized) | h raw (row nb) | queries (rows 31, 30, ..)]:
   phase 1 (NC1 cores): Gram partials T T^T over column tiles
   phase 2 (NC2 cores): G = sum; scores, rms(h), softmax and the output rms from G (scalar, on the writer);
     AI_k = sum_j w_kj N_j, XN_k = rms_norm(AI_k) * ln_k, TOUT = stack with row nb = rmsnorm(h)
@@ -16,6 +16,7 @@ import struct
 import torch
 import ttnn
 
+from ..env import env
 from ..tt import _cbd, _cores
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "kernels")
@@ -40,16 +41,26 @@ class InkAres:
         self.cbs1 = [_cbd(k1, 0, N1, bf), _cbd(k1, 1, N1, bf), _cbd(k1, 2, N1, bf), _cbd(k1, 3, 1, bf),
                      _cbd(k1, 5, N1, bf), _cbd(k1, 8, 1, f32)]
         self.cbs2 = [_cbd(k2, 0, N2, bf), _cbd(k2, 1, N2, bf), _cbd(k2, 2, N2, bf), _cbd(k2, 3, 1, bf),
-                     _cbd(k2, 4, 2, f32), _cbd(k2, 5, N2, bf), _cbd(k2, 6, 2, bf), _cbd(k2, 8, 1, f32),
+                     _cbd(k2, 4, 8, f32), _cbd(k2, 5, N2, bf), _cbd(k2, 6, 2, bf), _cbd(k2, 8, 1, f32),
                      _cbd(k2, 9, 9, bf), _cbd(k2, 10, 2, bf), _cbd(k2, 16, 2, bf), _cbd(k2, 17, 2, bf),
                      _cbd(k2, 18, 2, bf)]
         c = ttnn.ComputeConfigDescriptor()
         c.math_fidelity = ttnn.MathFidelity.HiFi4
         c.fp32_dest_acc_en = True
         c.math_approx_mode = False
+        utd = [ttnn.UnpackToDestMode.Default] * 64
+        utd[4] = ttnn.UnpackToDestMode.UnpackToDestFp32  # the Gram partials summed in full float32 (not via SrcA)
+        c.unpack_to_dest_mode = utd
         self.ccfg = c
         L1 = ttnn.L1_MEMORY_CONFIG
-        self.part = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32 * NC1, 32]), f32, ttnn.TILE_LAYOUT, dev, L1)
+        # fused (default): both phases in one program on the NC2 cores (one Gram partial per core + a barrier)
+        self.fused = env("INKLING_ARES_FUSED", "1") == "1"
+        self.part = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32 * max(NC1, NC2), 32]), f32, ttnn.TILE_LAYOUT,
+                                                   dev, L1)
+        self.noc2 = []
+        for x, y in self.c2:
+            w = dev.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+            self.noc2 += [w.x, w.y]
         z = lambda mem=L1: ttnn.from_torch(torch.zeros(1, 1, 32, H), dtype=bf, layout=ttnn.TILE_LAYOUT, device=dev,
                                            memory_config=mem)
         self.AI = [z()] + [z(ttnn.DRAM_MEMORY_CONFIG) for _ in range(2)]  # 1, 2: full layers only (whole tiles)
@@ -82,6 +93,7 @@ class InkAres:
 
     def _prog(self, phase, x, NB, nb, QT, nq, lns, tout, outs):
         coords, NT = (self.c1, self.NT1) if phase == 1 else (self.c2, self.NT2)
+        ncp = self.NC2 if phase == 3 else self.NC1  # partials summed in phase 2 / 3
         cores = _cores(coords)
         K = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -103,18 +115,20 @@ class InkAres:
             r_rt.append(((cx, cy), [x.buffer_address(), nbt.buffer_address(), QT.buffer_address(),
                                     self.sh.buffer_address(), self.part.buffer_address()]
                          + [t.buffer_address() for t in ln]
-                         + [j0, NT, int(NB is not None), nb, phase, self.NC1, nq, use_ln]))
-            c_rt.append(((cx, cy), [phase, NT, int(NB is not None), self.NC1, nq, use_ln, int(tout is not None)]))
+                         + [j0, NT, int(NB is not None), nb, phase, ncp, nq, use_ln]))
+            c_rt.append(((cx, cy), [phase, NT, int(NB is not None), ncp, nq, use_ln, int(tout is not None)]))
             w_rt.append(((cx, cy), [phase, self.part.buffer_address(), i, nb, nq, use_ln, int(tout is not None),
                                     fbits(1.0 / self.H), fbits(self.eps)]
-                         + [t.buffer_address() for t in ai] + [to.buffer_address(), j0, NT]))
+                         + [t.buffer_address() for t in ai] + [to.buffer_address(), j0, NT]
+                         + ([self.NC2] + self.noc2 if phase == 3 else [])))
         prog = ttnn.ProgramDescriptor(kernels=[
             K("ink_ar_reader.cpp", r_ct, r_rt, ttnn.ReaderConfigDescriptor()),
             K("ink_ar_writer.cpp", w_ct, w_rt, ttnn.WriterConfigDescriptor()),
             K("ink_ar_compute.cpp", [], c_rt, self.ccfg),
-        ], cbs=self.cbs1 if phase == 1 else self.cbs2)
+        ], cbs=self.cbs1 if phase == 1 else self.cbs2,
+            semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0)] if phase == 3 else [])
         ins = [x] + ([NB] if NB is not None else []) + [QT, self.sh, self.part]
-        if phase == 2:
+        if phase >= 2:
             seen = set()
             for t in (lns or []):
                 if id(t) not in seen:
@@ -130,6 +144,9 @@ class InkAres:
         assert nq <= (4 if outs is not None else 3)
         if outs is None:
             outs = self.XS if sharded else self.AI
-        self._prog(1, x, NB, nb, QT, nq, lns, tout, outs)
-        self._prog(2, x, NB, nb, QT, nq, lns, tout, outs)
+        if self.fused:
+            self._prog(3, x, NB, nb, QT, nq, lns, tout, outs)
+        else:
+            self._prog(1, x, NB, nb, QT, nq, lns, tout, outs)
+            self._prog(2, x, NB, nb, QT, nq, lns, tout, outs)
         return (None if lns else outs[:nq]), (outs[:nq] if lns else None), tout
