@@ -83,10 +83,20 @@ jobs:
   merge:
     name: gate 5 - auto-merge autonomous PRs
     needs: [cpu, device]
-    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'autonomous')
+    # the labels are read when this job runs: `gh pr create --label` adds them after the PR is opened, so the
+    # `opened` event that started this run does not carry them
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - name: squash-merge (all gates passed)
+      - name: squash-merge when labeled `autonomous` (all gates passed)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh pr merge ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --squash --delete-branch
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          labels=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name] | join(",")')
+          echo "labels: $labels"
+          case ",$labels," in
+            *,autonomous,*) gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --delete-branch --match-head-commit "$HEAD_SHA" ;;
+            *) echo "not labeled autonomous: left for a human" ;;
+          esac
