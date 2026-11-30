@@ -74,6 +74,11 @@ class Engine(PrefillMixin):
         self.RA = (self.R + 2 + 127) // 128 * 128
         assert self.R + 2 <= self.RA
         self.wdtype = wdtype
+        # weight formats of the attention linears (q, k, v, qkv, o) and of the lm_head: bfp8 (default) or bfp4
+        fmt = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
+        self.adtype = fmt[env("INKLING_ATTN_W", "bfp8")] if wdtype == ttnn.bfloat8_b else wdtype
+        self.ldtype = fmt[env("INKLING_LMHEAD_W", "bfp8")] if wdtype == ttnn.bfloat8_b else wdtype
+        self.odtype = fmt[env("INKLING_ATTN_O_W", env("INKLING_ATTN_W", "bfp8"))] if wdtype == ttnn.bfloat8_b else wdtype
         self.moek = None  # InkMoE (created with the first bfp8 / bfp4 expert layer)
         self.moeks = {}  # per weight format
         self.hi = _ck(ttnn.MathFidelity.HiFi4)
@@ -217,7 +222,8 @@ class Engine(PrefillMixin):
 
     def _fp32acc(self, lin):
         """DecodeLinear with float32 accumulation (its default accumulates in bf16)."""
-        fid = ttnn.MathFidelity.LoFi if self.wdtype == ttnn.bfloat4_b else ttnn.MathFidelity.HiFi2
+        # LoFi is exact for bfp4 weights (in SrcA: 5 mantissa bits) times bf16 activations (SrcB: 7 bits)
+        fid = ttnn.MathFidelity.LoFi if lin.w.dtype == ttnn.bfloat4_b else ttnn.MathFidelity.HiFi2
         lin.ck = ttnn.WormholeComputeKernelConfig(math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True,
                                                   packer_l1_acc=True)
         return lin
@@ -243,8 +249,9 @@ class Engine(PrefillMixin):
         sc = self.scale
 
         def lin(name, n, k, build):
-            w = None if has_cache(cp(name), self.wdtype) else build().to(torch.bfloat16)
-            return self._fp32acc(DecodeLinear(self.dev, w, self.wdtype, cache_file=cp(name), name=f"L{i}.{name}",
+            dt = self.odtype if name == "o" else self.adtype  # the output projection may differ (INKLING_ATTN_O_W)
+            w = None if has_cache(cp(name), dt) else build().to(torch.bfloat16)
+            return self._fp32acc(DecodeLinear(self.dev, w, dt, cache_file=cp(name), name=f"L{i}.{name}",
                                               shape=(k, n)))
 
         nq = NH * HD * 2 + NH * DR + NH
@@ -367,13 +374,13 @@ class Engine(PrefillMixin):
         for j in range(LM_CHUNKS):
             cf = f"{self.cache}/lm_head.{j}"
             w = None
-            if not has_cache(cf, self.wdtype):
+            if not has_cache(cf, self.ldtype):
                 if full is None:
                     full = self.ck.get_slice("unembed.weight")[:V]
                 part = full[j * cw: min(V, (j + 1) * cw)].float()
                 w = torch.zeros(H, cw, dtype=torch.bfloat16)
                 w[:, :part.shape[0]] = part.T.to(torch.bfloat16)
-            self.lm_chunks.append(self._fp32acc(DecodeLinear(self.dev, w, self.wdtype, cache_file=cf,
+            self.lm_chunks.append(self._fp32acc(DecodeLinear(self.dev, w, self.ldtype, cache_file=cf,
                                                              name=f"lm_head.{j}", shape=(H, cw))))
         self.embed = self.ck.get_slice("embed.weight")
         self.embed_norm = self.w("embed_norm.weight")
