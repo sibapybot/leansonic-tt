@@ -1,8 +1,10 @@
-# The autonomous improvement loop: an issue labeled `autonomous` (or a comment mentioning @claude on it) starts
-# Claude Code, which works in the autonomous zone (see CLAUDE.md) and opens a PR labeled `autonomous`. The PR goes
-# through gates.yml; when every gate passes it is merged without human review.
-# Needs: the Claude GitHub App installed on this repository (PRs it opens trigger gates.yml) and the secret
-# CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`) or ANTHROPIC_API_KEY.
+# The autonomous improvement loop: an issue labeled `autonomous` (or a comment by the owner mentioning @claude on
+# it) starts Claude Code, which works in the autonomous zone (see CLAUDE.md) and opens a PR labeled `autonomous`
+# with `gh pr create`. The PR goes through gates.yml; when every gate passes it is merged without human review.
+# Needs: the Claude GitHub App installed on this repository (a PR opened with its token triggers gates.yml; one
+# opened with GITHUB_TOKEN would not) and the secret CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`).
+# This job runs on GitHub's runner, without the Tenstorrent card: Claude can lint and build the Lean spec, but
+# device measurements (audits, benchmarks) happen only in the PR's gates.
 name: autonomous
 on:
   issues:
@@ -16,24 +18,42 @@ permissions:
   issues: write
   id-token: write
 
+concurrency: autonomous-${{ github.event.issue.number }}
+
 jobs:
   claude:
     if: >-
       (github.event_name == 'issues' && github.event.label.name == 'autonomous') ||
-      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude') &&
-       github.event.comment.user.login == github.repository_owner)
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+       contains(github.event.comment.body, '@claude') && github.event.comment.user.login == github.repository_owner)
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - name: install lean (elan)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           label_trigger: autonomous
+          claude_args: >-
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git:*),Bash(gh pr create:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh issue view:*),Bash(python3 ci/gate2_lint.py),Bash(python3 ci/check_lean_axioms.py),Bash(python3 ci/check_immutable_core.py:*),Bash(python3 tools/gen_kernel_table.py:*),Bash(lake:*)"
           prompt: |
-            Work on this issue following CLAUDE.md (autonomous zone only; never edit the trust core).
-            Open a pull request with the label `autonomous`, and the label `perf:<metric>` when the change
-            claims a speedup (decode_ms, prefill_tps or short_prefill_s). The PR is merged only if Gates 0-4 pass.
+            Work on issue #${{ github.event.issue.number }} of ${{ github.repository }} following CLAUDE.md
+            (autonomous zone only; never edit the trust core). This machine has no Tenstorrent card: you cannot run
+            the engine, Gate 3 or Gate 4 here; the PR's gates run them on the card.
+            Before finishing:
+            1. Run `python3 ci/gate2_lint.py`, `python3 ci/check_lean_axioms.py` and
+               `python3 ci/check_immutable_core.py origin/main HEAD`; fix what fails.
+            2. Commit on a new branch `claude/issue-${{ github.event.issue.number }}` and push it.
+            3. Open the pull request yourself with
+               `gh pr create --base main --label autonomous --title "<summary>" --body "Closes #${{ github.event.issue.number }}. <what and why>"`,
+               adding `--label perf:<metric>` (decode_ms, prefill_tps or short_prefill_s) only when the change claims
+               a speedup of that metric.
+            4. Comment on the issue with the PR link. If the issue cannot be done within the autonomous zone, say so
+               on the issue and open no PR.
