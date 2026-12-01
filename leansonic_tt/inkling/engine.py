@@ -115,6 +115,10 @@ class Engine(PrefillMixin):
         self.pos = 0
         self.dbg = None
         self.dbg_cur = {}
+        # speculative decoding (draft.py): the decode step also writes the draft's target features to FEATS
+        # (set_feature_apps before capture)
+        self.feat_apps = None
+        self.FEATS = None
 
     # ------------------------------------------------------------------------------------------------ helpers
     def tt(self, x, dt=ttnn.bfloat16, mem=DRAM, layout=ttnn.TILE_LAYOUT):
@@ -806,9 +810,33 @@ class Engine(PrefillMixin):
         """Per-step tensors derived on the device (none since the decode attention kernel builds its masks)."""
         return {}
 
+    def set_feature_apps(self, apps):
+        """Layer applications whose input h (+ the final norm output) the decode step writes to FEATS
+        [1,1,32,(len(apps) + 1) H] (row 0): the draft's target features."""
+        self.feat_apps = list(apps)
+        self.FEATS = self.tt(torch.zeros(1, 1, 32, (len(apps) + 1) * self.cfg.hidden))
+        # copies at the visit (the step's h buffers rotate and are overwritten before the end)
+        self.FH = [self.tt(torch.zeros(1, 1, 32, self.cfg.hidden), mem=L1) for _ in apps]
+
     def forward(self, logits=True):
-        c = self.cfg
         sc = self.step_consts()
+        feats = [] if self.feat_apps is not None and self.dbg is None else None
+        layer = self.layer
+
+        def lay(a, h, *args):
+            if feats is not None and a in self.feat_apps:
+                fh = self.FH[len(feats)]
+                ttnn.copy(h if h.memory_config() == fh.memory_config() else ttnn.to_memory_config(h, L1), fh)
+                feats.append(fh)
+            return layer(a, h, *args)
+        self.layer = lay
+        try:
+            return self._forward(logits, sc, feats)
+        finally:
+            self.layer = layer
+
+    def _forward(self, logits, sc, feats):
+        c = self.cfg
         h = self.X0
         if self.EMB is not None and self.dbg is None:
             h = ttnn.reshape(ttnn.embedding(self.TOK, self.EMB, layout=ttnn.TILE_LAYOUT, memory_config=DRAM),
@@ -846,6 +874,8 @@ class Engine(PrefillMixin):
             return None
         if self.dbg is None:
             f = self.ares(h, NB, nb, self.arQf, 1, self.arLNf, sharded=True)[1][0]
+            if feats is not None:
+                ttnn.copy(ttnn.concat(feats + [ttnn.to_memory_config(f, L1)], dim=-1, memory_config=L1), self.FEATS)
         else:
             f = self.attn_res1(self.qf_row, self.stack(NB, nb, self.rmsu(h)), nb + 1)
             f = ttnn.rms_norm(f, weight=self.lnf, epsilon=c.eps, memory_config=L1)
