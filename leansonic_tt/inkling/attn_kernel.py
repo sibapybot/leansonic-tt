@@ -88,8 +88,11 @@ class InkAttention:
         sb = (self.sink // C) * C
         return n_norm + (1 if sb >= n_norm * C else 0)
 
-    def __call__(self, q, kc, vc, rel, sinkv, pos, npos, sink_page=0):
-        """sink_page: the tile of sinkv whose row 0 holds the sink logits (e.g. a column tile of the linear output)."""
+    def __call__(self, q, kc, vc, rel, sinkv, pos, npos, sink_page=0, nt=1):
+        """sink_page: the tile of sinkv whose row t holds token t's sink logits (e.g. a column tile of the linear
+        output). nt (1, 2 or 4): tokens at positions pos[0] .. pos[0] + nt - 1 (a speculative verify step), q / rel
+        [1, 1, nt * 32, .] with token t in tile row t; npos = chunks(pos[0] + nt - 1) * C - 1; out row t = token t."""
+        assert nt in (1, 2, 4)
         RT, CT, HDT, S, NKV = self.RT, self.CT, self.HDT, self.S, self.NKV
         K = lambda src, ct, rt, cfg, cores: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -105,7 +108,7 @@ class InkAttention:
         mc = _cores(self.m_coords)
         scale_bits = struct.unpack("<I", struct.pack("<f", self.scale))[0]
         prog = ttnn.ProgramDescriptor(kernels=[
-            K("ink_attn_reader.cpp", r_ct, [((x, y), ad + [g, s, sink_page]) for (x, y), (g, s) in
+            K("ink_attn_reader.cpp", r_ct, [((x, y), ad + [g, s, sink_page, nt]) for (x, y), (g, s) in
                                             zip(self.m_coords, self.m_assign)], ttnn.ReaderConfigDescriptor(), mc),
             K("gqa_attn_writer.cpp", w_ct, [((x, y), [pa, g, s]) for (x, y), (g, s) in
                                             zip(self.m_coords, self.m_assign)], ttnn.WriterConfigDescriptor(), mc),
@@ -116,7 +119,7 @@ class InkAttention:
         cc = _cores(self.c_coords)
         cr_ct = [RT, HDT, NKV, S, self.DT, 1, self.C, 32] + \
             ttnn.TensorAccessorArgs(self.part).get_compile_time_args() + ttnn.TensorAccessorArgs(npos).get_compile_time_args()
-        cw_ct = [1, self.GH, HDT, self.DT] + ttnn.TensorAccessorArgs(self.out).get_compile_time_args()
+        cw_ct = [nt, self.GH, HDT, self.DT] + ttnn.TensorAccessorArgs(self.out).get_compile_time_args()
         oa = self.out.buffer_address()
         prog = ttnn.ProgramDescriptor(kernels=[
             K("gqa_comb_reader.cpp", cr_ct, [((x, y), [pa, npos.buffer_address(), g, r, dg, 0])

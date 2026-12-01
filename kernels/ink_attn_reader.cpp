@@ -7,14 +7,15 @@
 // Values are in units of 1 / scale (the compute multiplies mask + QK^T by the softmax scale).
 // Chunks (C = CT * 32 keys): the n_norm chunks covering [0, ring ? min(P0 + 1, R) : P0 + 1), then the chunk of
 // SINK if it is not among them; split s takes a contiguous range of that list (as gqa_attn).
-// Q rows: row r < GH = q head g * GH + r (one token, QMODE 0 gather); rows >= GH fully masked (ignored downstream).
-//   Q    : [1, 1, NH, HD] bf16 TILE (not pre-scaled)
-//   REL  : [1, 1, NH, WR] bf16 TILE, the relative bias by distance (WR = R for the ring, W for full layers)
-//   SINKV: [1, 1, 1, NH] bf16 TILE (row 0, column h)
+// NT tokens (1, 2 or 4; a speculative verify step): token t is at position P0 + t and sees keys up to it.
+// Q rows: row h * NT + t = q head g * GH + h of token t; rows >= GH * NT fully masked (ignored downstream).
+//   Q    : [1, 1, NT * 32, HD] bf16 TILE (not pre-scaled), token t's heads in rows t * 32 + head
+//   REL  : [1, 1, NT * 32, WR] bf16 TILE, the relative bias by distance (WR = R for the ring, W for full layers)
+//   SINKV: tile SINK_PAGE, row t, column h (bf16)
 //   POS  : int32 [8], POS[0] = P0
 // CT: 0 RT(=1), 1 CT, 2 S, 3 NKV, 4 GH, 5 HDT, 6 KVTB, 7 BSL, 8 RING, 9 R, 10 W, 11 SINK, 12 WRT (REL column tiles),
 //     then accessors Q, Kc, Vc, POS, SC, CF, REL, SINKV
-// RT: 0..7 addrs, 8 g, 9 s
+// RT: 0..7 addrs, 8 g, 9 s, 10 sink page, 11 NT
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -59,7 +60,8 @@ void kernel_main() {
     const auto sSK = TensorAccessor(aSK, get_arg_val<uint32_t>(7));
     const uint32_t g = get_arg_val<uint32_t>(8);
     const uint32_t s = get_arg_val<uint32_t>(9);
-    const uint32_t sink_page = get_arg_val<uint32_t>(10);  // tile of SINKV holding the sink logits in row 0
+    const uint32_t sink_page = get_arg_val<uint32_t>(10);  // tile of SINKV holding the sink logits (row t)
+    const uint32_t NT = get_arg_val<uint32_t>(11);
 
     constexpr uint32_t TB = 2048;
     constexpr uint32_t C = CT * 32;
@@ -72,15 +74,14 @@ void kernel_main() {
     noc.async_read(sP, scr, 32, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
     const uint32_t P0 = (uint32_t)(reinterpret_cast<volatile tt_l1_ptr int32_t*>(sbase)[0]);
-    const uint32_t nn = RING ? (P0 + 1 < R ? P0 + 1 : R) : P0 + 1;
+    const uint32_t PL = P0 + NT - 1;  // the last token's position: chunks and the bias cover up to it
+    const uint32_t nn = RING ? (PL + 1 < R ? PL + 1 : R) : PL + 1;
     const uint32_t n_norm = (nn + C - 1) / C;
     constexpr uint32_t SBASE = (SINK / C) * C;
     const uint32_t nch = n_norm + (SBASE >= n_norm * C ? 1 : 0);
     const uint32_t base_n = nch / S, rem = nch % S;
     const uint32_t c0 = s * base_n + (s < rem ? s : rem);
     const uint32_t c1 = c0 + base_n + (s < rem ? 1 : 0);
-    const uint32_t cpos = P0 % R;
-    const uint32_t dmax = P0 < W - 1 ? P0 : W - 1;
 
     CircularBuffer info(c_INFO);
     info.reserve_back(1);
@@ -103,29 +104,33 @@ void kernel_main() {
     bool need_rel = false;
     for (uint32_t cc = c0; cc < c1; ++cc) {
         const uint32_t base = cc < n_norm ? cc * C : SBASE;
-        if (RING || base + C + W > P0 + 1) need_rel = true;
+        if (RING || base + C + W > P0 + 1) need_rel = true;  // (P0: the first token reaches back furthest)
     }
     // only the face rows of this group's heads are read (32-byte runs): every core reading whole REL / Q tiles
-    // from the few cores that hold them was the bottleneck. Local REL layout: [GH][WRT * 32] bf16, then the sink
-    // values of the group's heads.
+    // from the few cores that hold them was the bottleneck. Local REL layout: [NT][GH][WRT * 32] bf16, then the
+    // sink values of each token (32 bf16 each).
     crel.reserve_back(WRT + 1);
     const uint32_t rbase = crel.get_write_ptr();
     auto face_off = [](uint32_t row, uint32_t f) { return (((row >> 4) * 2 + f) * 256 + (row & 15) * 16) * 2; };
     if (need_rel) {
-        for (uint32_t h = 0; h < GH; ++h) {
-            const uint32_t hh = g * GH + h;
-            for (uint32_t t = 0; t < WRT; ++t) {
-                for (uint32_t f = 0; f < 2; ++f) {
-                    noc.async_read(sREL, crel, 32, {.page_id = t, .offset_bytes = face_off(hh, f)},
-                                   {.offset_bytes = ((h * WRT + t) * 32 + f * 16) * 2});
+        for (uint32_t t = 0; t < NT; ++t) {
+            for (uint32_t h = 0; h < GH; ++h) {
+                const uint32_t hh = g * GH + h;
+                for (uint32_t c = 0; c < WRT; ++c) {
+                    for (uint32_t f = 0; f < 2; ++f) {
+                        noc.async_read(sREL, crel, 32, {.page_id = t * WRT + c, .offset_bytes = face_off(hh, f)},
+                                       {.offset_bytes = (((t * GH + h) * WRT + c) * 32 + f * 16) * 2});
+                    }
                 }
             }
         }
     }
-    const uint32_t skoff = GH * WRT * 32 * 2;
-    for (uint32_t f = 0; f < 2; ++f) {  // row 0 of the sink tile (heads in columns)
-        noc.async_read(sSK, crel, 32, {.page_id = sink_page, .offset_bytes = face_off(0, f)},
-                       {.offset_bytes = skoff + f * 32});
+    const uint32_t skoff = NT * GH * WRT * 32 * 2;
+    for (uint32_t t = 0; t < NT; ++t) {  // row t of the sink tile (heads in columns)
+        for (uint32_t f = 0; f < 2; ++f) {
+            noc.async_read(sSK, crel, 32, {.page_id = sink_page, .offset_bytes = face_off(t, f)},
+                           {.offset_bytes = skoff + t * 64 + f * 32});
+        }
     }
     if (active) {
         cq.reserve_back(RT * HDT);
@@ -134,13 +139,15 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(qbase + d * TB);
             for (uint32_t w = 0; w < TB / 4; ++w) z[w] = 0;
         }
-        // q rows of the group -> rows h' of the Q tiles
-        for (uint32_t h = 0; h < GH; ++h) {
-            const uint32_t srow = g * GH + h;
-            for (uint32_t d = 0; d < HDT; ++d) {
-                for (uint32_t f = 0; f < 2; ++f) {
-                    noc.async_read(sQ, cq, 32, {.page_id = d, .offset_bytes = face_off(srow, f)},
-                                   {.offset_bytes = d * TB + face_off(h, f)});
+        // q rows of the group -> rows h' * NT + t of the Q tiles
+        for (uint32_t t = 0; t < NT; ++t) {
+            for (uint32_t h = 0; h < GH; ++h) {
+                const uint32_t srow = g * GH + h;
+                for (uint32_t d = 0; d < HDT; ++d) {
+                    for (uint32_t f = 0; f < 2; ++f) {
+                        noc.async_read(sQ, cq, 32, {.page_id = t * HDT + d, .offset_bytes = face_off(srow, f)},
+                                       {.offset_bytes = d * TB + face_off(h * NT + t, f)});
+                    }
                 }
             }
         }
@@ -170,31 +177,36 @@ void kernel_main() {
             for (uint32_t i = 0; i < 512; ++i) m32[i] = ((uint32_t)NEG << 16) | NEG;
             volatile tt_l1_ptr uint16_t* mt = m + j * 1024;
             const uint32_t k0 = base + j * 32;
-            for (uint32_t col = 0; col < 32; ++col) {
-                const uint32_t key = k0 + col;
-                int32_t dist = -1;  // -1: masked; -2: sink; else the distance
-                if (key == SINK) {
-                    dist = -2;
-                } else if (RING) {
-                    if (key < R) {
-                        const uint32_t dd = cpos >= key ? cpos - key : cpos + R - key;
-                        if (dd <= dmax) dist = (int32_t)dd;
+            for (uint32_t t = 0; t < NT; ++t) {
+                const uint32_t Pt = P0 + t;
+                const uint32_t cpos = Pt % R;
+                const uint32_t dmax = Pt < W - 1 ? Pt : W - 1;
+                for (uint32_t col = 0; col < 32; ++col) {
+                    const uint32_t key = k0 + col;
+                    int32_t dist = -1;  // -1: masked; -2: sink; else the distance
+                    if (key == SINK) {
+                        dist = -2;
+                    } else if (RING) {  // later tokens' slots are R - 1.. away: beyond dmax (R > W + NT)
+                        if (key < R) {
+                            const uint32_t dd = cpos >= key ? cpos - key : cpos + R - key;
+                            if (dd <= dmax) dist = (int32_t)dd;
+                        }
+                    } else if (key <= Pt) {
+                        dist = (int32_t)(Pt - key);
                     }
-                } else if (key <= P0) {
-                    dist = (int32_t)(P0 - key);
-                }
-                if (dist == -1) continue;
-                for (uint32_t h = 0; h < GH; ++h) {
-                    uint16_t v;
-                    if (dist == -2) {
-                        const uint32_t hh = g * GH + h;
-                        v = sk[(hh >> 4) * 16 + (hh & 15)];
-                    } else if ((uint32_t)dist < WRT * 32 && (RING || (uint32_t)dist < W)) {
-                        v = rel[h * WRT * 32 + (uint32_t)dist];
-                    } else {
-                        v = 0;
+                    if (dist == -1) continue;
+                    for (uint32_t h = 0; h < GH; ++h) {
+                        uint16_t v;
+                        if (dist == -2) {
+                            const uint32_t hh = g * GH + h;
+                            v = sk[t * 32 + (hh >> 4) * 16 + (hh & 15)];
+                        } else if ((uint32_t)dist < WRT * 32 && (RING || (uint32_t)dist < W)) {
+                            v = rel[(t * GH + h) * WRT * 32 + (uint32_t)dist];
+                        } else {
+                            v = 0;
+                        }
+                        mt[elem_off(h * NT + t, col)] = v;
                     }
-                    mt[elem_off(h, col)] = v;
                 }
             }
         }
