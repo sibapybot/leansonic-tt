@@ -32,17 +32,26 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* z2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(du);
         for (uint32_t i = 0; i < 512; ++i) z[i] = z2[i] = 0;
     }
-    // experts selected by this core's reader (semaphore 2 = n + 1)
+    // the distinct experts of the step (semaphore 2 = n + 1, set by this core's reader once CB 6 holds the pair
+    // table: word 1 + u = first entry of expert u, words 64.. = p | t << 8): row t of expert u's tile -> dense row p
     volatile tt_l1_ptr uint32_t* sn = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
     noc_semaphore_wait_min(sn, 1);
     const uint32_t n = *sn - 1;
-    for (uint32_t k = 0; k < n; ++k) {
+    CircularBuffer ctab(6);
+    volatile tt_l1_ptr uint32_t* tab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctab.get_read_ptr());
+    for (uint32_t u = 0; u < n; ++u) {
         cg.wait_front(1);
         cu.wait_front(1);
-        const uint32_t g = cg.get_read_ptr(), u = cu.get_read_ptr();
-        for (uint32_t f = 0; f < 2; ++f) {  // row 0 of faces 0 / 1 -> row k
-            copy32(dg + f * 512 + k * 32, g + f * 512);
-            copy32(du + f * 512 + k * 32, u + f * 512);
+        const uint32_t g = cg.get_read_ptr(), up = cu.get_read_ptr();
+        for (uint32_t m = tab[1 + u]; m < tab[2 + u]; ++m) {
+            const uint32_t p = tab[64 + m] & 0xff, t = tab[64 + m] >> 8;
+            // row t (face rows of faces 0 / 1, or 2 / 3 for t >= 16) -> row p
+            for (uint32_t f = 0; f < 2; ++f) {
+                const uint32_t so = ((t >> 4) * 2 + f) * 512 + (t & 15) * 32;
+                const uint32_t dof = ((p >> 4) * 2 + f) * 512 + (p & 15) * 32;
+                copy32(dg + dof, g + so);
+                copy32(du + dof, up + so);
+            }
         }
         cg.pop_front(1);
         cu.pop_front(1);

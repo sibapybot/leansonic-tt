@@ -84,42 +84,48 @@ void kernel_main() {
     // expert ids and routing weights (row 0 of each WCOL tile)
     csc.reserve_back(1);
     const uint32_t sb = csc.get_write_ptr();
-    noc.async_read(sI, csc, 16, {.page_id = 0}, {.offset_bytes = 0});
-    for (uint32_t k = 0; k < K; ++k) noc.async_read(sW, csc, 32, {.page_id = k}, {.offset_bytes = 64 + k * 32});
+    const uint32_t ncores = get_arg_val<uint32_t>(9);
+    const uint32_t T = get_arg_val<uint32_t>(12 + 2 * ncores);  // tokens (rows 0..T-1 of X; a verify step)
+    const uint32_t TK = T * K;
+    noc.async_read(sI, csc, (TK * 2 + 31) / 32 * 32, {.page_id = 0}, {.offset_bytes = 0});
+    for (uint32_t k = 0; k < TK; ++k) noc.async_read(sW, csc, 32, {.page_id = k}, {.offset_bytes = 64 + k * 32});
     cx.reserve_back(KT);
     for (uint32_t j = 0; j < KT; ++j) noc.async_read(sX, cx, TB, {.page_id = j}, {.offset_bytes = j * TB});
     noc.async_read_barrier();
     cx.push_back(KT);
     volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sb);
     volatile tt_l1_ptr uint16_t* wv = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sb + 64);
-    // expert selection (RT after the NoC list: mode, param): 0 all K (as routed), 1 the param largest weights,
-    // 2 the fewest largest weights reaching param (float bits) of the weight sum; kept weights rescaled to the
-    // routed sum (= the model's normalization over the kept set), kept in routed order
-    const uint32_t ncores = get_arg_val<uint32_t>(9);
+    // expert selection per token (RT after the NoC list: mode, param): 0 all K (as routed), 1 the param largest
+    // weights, 2 the fewest largest weights reaching param (float bits) of the weight sum; kept weights rescaled
+    // to the routed sum (= the model's normalization over the kept set). Kept (token, expert) pairs p, in token
+    // order; the experts are read once each, in ascending id (u), so that a token's combine order does not depend
+    // on the other tokens (a verify step's rows equal one-token steps).
     const uint32_t mode = get_arg_val<uint32_t>(10 + 2 * ncores), prm = get_arg_val<uint32_t>(11 + 2 * ncores);
-    uint32_t e_[K];
-    uint16_t wb[K];
-    uint32_t n = 0;
-    if (mode == 0) {
-        for (uint32_t k = 0; k < K; ++k) {
-            e_[k] = ids[k];
-            wb[k] = wv[k * 16];
+    uint32_t pe[32], pt[32];
+    uint16_t pw[32];
+    uint32_t np = 0;
+    for (uint32_t t = 0; t < T; ++t) {
+        if (mode == 0) {
+            for (uint32_t k = 0; k < K; ++k) {
+                pe[np] = ids[t * K + k];
+                pw[np] = wv[(t * K + k) * 16];
+                pt[np++] = t;
+            }
+            continue;
         }
-        n = K;
-    } else {
         float wf[K], total = 0.0f;
         uint32_t ord[K];
         for (uint32_t k = 0; k < K; ++k) {
-            wf[k] = bf2f(wv[k * 16]);
+            wf[k] = bf2f(wv[(t * K + k) * 16]);
             total += wf[k];
             ord[k] = k;
         }
         for (uint32_t i = 0; i < K; ++i)  // indices by weight, descending
             for (uint32_t j = i + 1; j < K; ++j)
                 if (wf[ord[j]] > wf[ord[i]]) {
-                    const uint32_t t = ord[i];
+                    const uint32_t x = ord[i];
                     ord[i] = ord[j];
-                    ord[j] = t;
+                    ord[j] = x;
                 }
         uint32_t keep = K;
         if (mode == 1) {
@@ -140,16 +146,41 @@ void kernel_main() {
         const float sc = total / ks;
         for (uint32_t k = 0; k < K; ++k)
             if (kp[k]) {
-                e_[n] = ids[k];
-                wb[n] = f2bf(wf[k] * sc);
-                ++n;
+                pe[np] = ids[t * K + k];
+                pw[np] = f2bf(wf[k] * sc);
+                pt[np++] = t;
             }
     }
-    // n -> the writer (semaphore 2 = n + 1, this core) and the compute (CB 6, word 0)
+    // unique experts, ascending
+    uint32_t e_[32], pu[32];
+    uint32_t n = 0;
+    for (uint32_t p = 0; p < np; ++p) {
+        uint32_t i = 0;
+        while (i < n && e_[i] < pe[p]) ++i;
+        if (i < n && e_[i] == pe[p]) continue;
+        for (uint32_t j = n; j > i; --j) e_[j] = e_[j - 1];
+        e_[i] = pe[p];
+        ++n;
+    }
+    for (uint32_t p = 0; p < np; ++p) {
+        uint32_t i = 0;
+        while (e_[i] != pe[p]) ++i;
+        pu[p] = i;
+    }
+    // n -> the writer (semaphore 2 = n + 1, this core) and the compute (CB 6 word 0); CB 6 also holds the pair
+    // table for the writer: word 1 + u = first entry of expert u (n + 1 words), words 64.. = p | t << 8 by u
     {
         CircularBuffer cn(6);
         cn.reserve_back(1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cn.get_write_ptr()) = n;
+        volatile tt_l1_ptr uint32_t* tab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cn.get_write_ptr());
+        tab[0] = n;
+        uint32_t m = 0;
+        for (uint32_t u = 0; u < n; ++u) {
+            tab[1 + u] = m;
+            for (uint32_t p = 0; p < np; ++p)
+                if (pu[p] == u) tab[64 + m++] = p | (pt[p] << 8);
+        }
+        tab[1 + n] = m;
         cn.push_back(1);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)) = n + 1;
     }
@@ -168,14 +199,17 @@ void kernel_main() {
     const uint32_t stage = g_stage;
     if (stage == 1) return;
     // selectors: SEL_e [0][e] = w_e
-    cs.reserve_back(K);
+    cs.reserve_back(n);
     {
         volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cs.get_write_ptr());
-        for (uint32_t i = 0; i < K * 512; ++i) z[i] = 0;
+        for (uint32_t i = 0; i < n * 512; ++i) z[i] = 0;
         volatile tt_l1_ptr uint16_t* s = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cs.get_write_ptr());
-        for (uint32_t k = 0; k < n; ++k) s[k * 1024 + k] = wb[k];
+        for (uint32_t p = 0; p < np; ++p) {  // SEL_u [t][p] = w_p: row t of the combine sums token t's pairs
+            const uint32_t r = pt[p];
+            s[pu[p] * 1024 + ((r >> 4) * 2 + (p >> 4)) * 256 + (r & 15) * 16 + (p & 15)] = pw[p];
+        }
     }
-    cs.push_back(K);
+    cs.push_back(n);
     // down weights of the first expert, prefetched while the act tiles are made (MAXF - 1 blocks: none pushed, so
     // the ring never waits on the compute, which is waiting for the act tiles)
     const uint32_t b0 = c % 4 + 4 * first;

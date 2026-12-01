@@ -65,10 +65,11 @@ class InkMoE:
         self.pb = {ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}[wdtype]  # bytes per weight tile
         cores = _cores(self.coords)
         bf, b8 = ttnn.bfloat16, wdtype
-        self.cbs = [_cbd(cores, 0, 72, bf), _cbd(cores, 1, ring[0] * ring[1], b8), _cbd(cores, 2, 36, bf), _cbd(cores, 3, K, bf),
+        MU = 32  # distinct experts of a verify step (<= 4 tokens x 8): SEL and the down outputs Y per expert
+        self.cbs = [_cbd(cores, 0, 72, bf), _cbd(cores, 1, ring[0] * ring[1], b8), _cbd(cores, 2, 36, bf), _cbd(cores, 3, MU, bf),
                     _cbd(cores, 4, 2, bf), _cbd(cores, 5, 2, bf), _cbd(cores, 6, 1, bf), _cbd(cores, 7, 1, bf),
                     _cbd(cores, 8, 1, bf),
-                    _cbd(cores, 9, 1, bf), _cbd(cores, 10, 1, bf), _cbd(cores, 11, 2 * K, bf),
+                    _cbd(cores, 9, 1, bf), _cbd(cores, 10, 1, bf), _cbd(cores, 11, 2 * MU, bf),
                     _cbd(cores, 16, 2, bf)]
         c = ttnn.ComputeConfigDescriptor()
         # as the sparse matmuls: HiFi2 covers bfp8's mantissa, bfp4 needs only LoFi
@@ -129,7 +130,10 @@ class InkMoE:
         assert Egu.dtype == self.wdtype and Edn.dtype == self.wdtype
         return self._reorder(Egu, 0), self._reorder(Edn, 1)
 
-    def __call__(self, x, ids, wcol, gu, dn, stage=3):
+    def __call__(self, x, ids, wcol, gu, dn, stage=3, ntok=1):
+        """ntok: tokens in rows 0..ntok-1 of x (a verify step), ids / wcol of ntok * 8 routed pairs (the router's
+        multi-token buffers); every distinct expert is read once; out row t = token t."""
+        assert 1 <= ntok <= 4
         cores = _cores(self.coords)
         Kd = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -144,7 +148,7 @@ class InkMoE:
         for c, xy in enumerate(self.coords):
             r_rt.append((xy, [x.buffer_address(), ids.buffer_address(), wcol.buffer_address(), gu.buffer_address(),
                               dn.buffer_address(), c, self.gather.buffer_address(), self.pb, stage, self.NC] + nocxy
-                         + list(self.select)))
+                         + list(self.select) + [ntok]))
             c_rt.append((xy, [fbits(1.0 / self.gc), fbits(1.0 / self.uc), stage, (c // 4) % 2]))
             w_rt.append((xy, [self.gather.buffer_address(), self.out.buffer_address(), c, self.noc[0].x, self.noc[0].y,
                               self.NC, 0, 0, 0, 0, 0, stage]))

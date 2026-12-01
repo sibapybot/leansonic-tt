@@ -22,7 +22,6 @@
 
 constexpr uint32_t c_X = 0, c_W = 1, c_D = 2, c_S = 3, c_G = 4, c_U = 5, c_N = 6, c_DG = 8, c_DU = 9, c_A = 10, c_Y = 11,
                    c_O = 16;
-constexpr uint32_t K = 8;
 
 FORCE_INLINE void pack_to(uint32_t dst, uint32_t cb) {
     cb_reserve_back(cb, 1);
@@ -43,7 +42,7 @@ void kernel_main() {
     compute_kernel_hw_startup(c_W, c_X, c_G);
     const uint32_t stage = get_arg_val<uint32_t>(2), first = get_arg_val<uint32_t>(3);
     cb_wait_front(c_N, 1);
-    const uint32_t n = read_tile_value(c_N, 0, 0);  // experts selected by the reader (<= K)
+    const uint32_t n = read_tile_value(c_N, 0, 0);  // distinct experts of the step's tokens (<= 32)
     cb_wait_front(c_X, 72);
     for (uint32_t k = 0; k < n; ++k) {
         tile_regs_acquire();
@@ -124,7 +123,7 @@ void kernel_main() {
     }
     cb_pop_front(c_D, 36);
     // combine
-    cb_wait_front(c_S, K);
+    cb_wait_front(c_S, n);  // SEL_u: [t][p] = weight of pair p (expert u, token t)
     cb_wait_front(c_Y, 2 * n);
     tile_regs_acquire();
     zero2();
@@ -139,7 +138,7 @@ void kernel_main() {
     pack_to(0, c_O);
     pack_to(1, c_O);
     tile_regs_release();
-    cb_pop_front(c_S, K);
+    cb_pop_front(c_S, n);
     cb_pop_front(c_Y, 2 * n);
     cb_pop_front(c_N, 1);
 }

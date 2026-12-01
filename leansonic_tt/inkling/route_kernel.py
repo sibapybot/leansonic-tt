@@ -97,8 +97,24 @@ class InkRouter:
                                    layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=L1)
         self.wcol = ttnn.from_torch(torch.zeros(1, K, 1, 1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
                                     memory_config=L1)
+        self.multi = {}
 
-    def __call__(self, x, Wg, bias):
+    def _bufs(self, T):
+        """IDS uint16 [1,1,1,T*K] and WCOL [1, T*K, 1, 1] for T tokens (token t: ids t*K.., WCOL tiles t*K..)."""
+        if T == 1:
+            return self.ids, self.wcol
+        if T not in self.multi:
+            L1 = ttnn.L1_MEMORY_CONFIG
+            self.multi[T] = (
+                ttnn.from_torch(torch.zeros(1, 1, 1, T * self.K, dtype=torch.int32), dtype=ttnn.uint16,
+                                layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=L1),
+                ttnn.from_torch(torch.zeros(1, T * self.K, 1, 1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                device=self.dev, memory_config=L1))
+        return self.multi[T]
+
+    def __call__(self, x, Wg, bias, ntok=1):
+        """ntok: route rows 0..ntok-1 of x (a verify step)."""
+        ids, wcol = self._bufs(ntok)
         cores = _cores(self.coords)
         Kd = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -114,15 +130,15 @@ class InkRouter:
             r_rt.append((xy, [x.buffer_address(), Wg.buffer_address(), bias.buffer_address(), c, ks * self.KTC,
                               self.KTC, n, self.NT, self.NC] + nocxy))
             c_rt.append((xy, [self.KTC, int(c == 0), self.NT, self.KS]))
-            w_rt.append((xy, [self.ids.buffer_address(), self.wcol.buffer_address(), self.NT, self.K, kb, int(c == 0),
-                              self.noc[0].x, self.noc[0].y]))
+            w_rt.append((xy, [ids.buffer_address(), wcol.buffer_address(), self.NT, self.K, kb, int(c == 0),
+                              self.noc[0].x, self.noc[0].y, ntok]))
         sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0),
                 ttnn.SemaphoreDescriptor(id=1, core_ranges=cores, initial_value=0)]
         prog = ttnn.ProgramDescriptor(kernels=[
             Kd("ink_router_reader.cpp", r_ct, r_rt, ttnn.ReaderConfigDescriptor()),
-            Kd("ink_router_writer.cpp", ttnn.TensorAccessorArgs(self.ids).get_compile_time_args() +
-               ttnn.TensorAccessorArgs(self.wcol).get_compile_time_args(), w_rt, ttnn.WriterConfigDescriptor()),
+            Kd("ink_router_writer.cpp", ttnn.TensorAccessorArgs(ids).get_compile_time_args() +
+               ttnn.TensorAccessorArgs(wcol).get_compile_time_args(), w_rt, ttnn.WriterConfigDescriptor()),
             Kd("ink_router_compute.cpp", [], c_rt, self.ccfg),
         ], semaphores=sems, cbs=self.cbs)
-        ttnn.generic_op([x, Wg, bias, self.ids, self.wcol], prog)
-        return self.ids, self.wcol
+        ttnn.generic_op([x, Wg, bias, ids, wcol], prog)
+        return ids, wcol
