@@ -879,28 +879,41 @@ class Engine(PrefillMixin):
 
     def set_slots(self, read, write):
         """History slots of the next verify step: read slot `read`, write token t's history to `write` + t."""
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([read, write] + [0] * 6, dtype=torch.int32),
-                                                        dtype=ttnn.int32), self.ACC)
+        self.put(self.slots_host(read, write))
+
+    def verify_pos_host(self, pos, T):
+        """Host tensors of a verify step's position inputs (T tokens from pos): [(device, host)]."""
+        c = self.cfg
+        last = pos + T - 1
+        pad = lambda v: (v + [v[-1]] * 8)[:8]
+        i32 = lambda v: ttnn.from_torch(torch.tensor(v, dtype=torch.int32), dtype=ttnn.int32)
+        out = [(self.D_RING, i32(pad([(pos + j) % self.R for j in range(T)]))),
+               (self.D_POSF, i32(pad([pos + j for j in range(T)]))),
+               (self.D_NPR, i32([self.att_ring.chunks(last) * self.att_ring.C - 1] * 8)),
+               (self.D_NPF, i32([self.att_full.chunks(last) * self.att_full.C - 1] * 8))]
+        out += [(self.TAUT[j], ttnn.from_torch(torch.full((1, 1, 1, 1), c.tau(pos + j)), dtype=ttnn.bfloat16,
+                                               layout=ttnn.TILE_LAYOUT)) for j in range(T)]
+        return out
+
+    def slots_host(self, read, write):
+        return [(self.ACC, ttnn.from_torch(torch.tensor([read, write] + [0] * 6, dtype=torch.int32),
+                                           dtype=ttnn.int32))]
+
+    @staticmethod
+    def put(pairs):
+        for t, h in pairs:
+            ttnn.copy_host_to_device_tensor(h, t)
 
     def write_verify_inputs(self, tokens, pos):
         """Tokens at positions pos.. (a verify step of len(tokens) rows)."""
-        c, T = self.cfg, len(tokens)
+        c = self.cfg
         ids = getattr(self, "_tok_host", None)
         if ids is None:
             ids = self._tok_host = torch.full((1, 32), c.vocab_unpadded, dtype=torch.int32)
         ids[0, :] = c.vocab_unpadded
-        ids[0, :T] = torch.tensor(tokens, dtype=torch.int32)
+        ids[0, :len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(ids, dtype=ttnn.uint32), self.TOK)
-        last = pos + T - 1
-        pad = lambda v: (v + [v[-1]] * 8)[:8]
-        for t, v in ((self.D_RING, pad([(pos + j) % self.R for j in range(T)])),
-                     (self.D_POSF, pad([pos + j for j in range(T)])),
-                     (self.D_NPR, [self.att_ring.chunks(last) * self.att_ring.C - 1] * 8),
-                     (self.D_NPF, [self.att_full.chunks(last) * self.att_full.C - 1] * 8)):
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor(v, dtype=torch.int32), dtype=ttnn.int32), t)
-        for j in range(T):
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((1, 1, 1, 1), c.tau(pos + j)),
-                                                            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.TAUT[j])
+        self.put(self.verify_pos_host(pos, len(tokens)))
         self.pos_on_dev = None  # the decode position inputs were overwritten
 
     def vforward(self, T):

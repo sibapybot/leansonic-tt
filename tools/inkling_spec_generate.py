@@ -28,6 +28,9 @@ def main():
     ap.add_argument("--new", type=int, default=160)
     ap.add_argument("--prompts", type=int, default=len(PROMPTS))
     ap.add_argument("--profile", action="store_true", help="host wall time per phase of a cycle (synchronizing)")
+    ap.add_argument("--fast", action="store_true",
+                    help="pipelined cycles: the draft writes the verify tokens on the device, one read per cycle, the "
+                         "next cycle's inputs prepared for every kept count while the device runs")
     a = ap.parse_args()
     import ttnn
     from transformers import AutoTokenizer
@@ -48,11 +51,12 @@ def main():
         dr.write_commit_inputs(0, 1)  # compile the draft before any trace exists
         dr.commit(eng.FEATS)
         dr.write_inputs(0, 1)
-        dr.forward(K)
+        dr.forward(K, out_tok=eng.TOK if a.fast else None)
         ttnn.synchronize_device(dev)
         eng.capture()
         tr = {}
-        for name, fn in (("commit", lambda: dr.commit(eng.FEATS)), ("draft", lambda: dr.forward(K))):
+        for name, fn in (("commit", lambda: dr.commit(eng.FEATS)),
+                         ("draft", lambda: dr.forward(K, out_tok=eng.TOK if a.fast else None))):
             tid = ttnn.begin_trace_capture(dev, cq_id=0)
             out = fn()
             ttnn.end_trace_capture(dev, tid, cq_id=0)
@@ -94,7 +98,31 @@ def main():
                     t = time.perf_counter()
                     prof[name] = prof.get(name, 0.0) + t - mark[0]
                     mark[0] = t
-            while len(spec) < a.new:
+            if a.fast:
+                pending = dr.pos_host(p) + eng.verify_pos_host(p, T)  # the first cycle: nothing to commit
+                commit = False
+            while a.fast and len(spec) < a.new:
+                wbase = 1 + 4 * bank
+                dr.put(pending + dr.tok_host(anchor) + eng.slots_host(rslot, wbase))
+                if commit:
+                    run("commit")
+                run("draft")  # writes [anchor, drafts] into the verify input
+                ttnn.execute_trace(dev, eng.vtraces[T][0], cq_id=0, blocking=False)
+                # while the device runs: the next cycle's inputs for every kept count
+                cand = [dr.commit_host(p, kp + 1) + dr.pos_host(p + kp + 1) + eng.verify_pos_host(p + kp + 1, T)
+                        for kp in range(K + 1)]
+                drafts = ttnn.to_torch(eng.TOK).flatten()[1:K + 1].tolist()
+                rows = eng.read_topk(eng.vtraces[T][1], T)
+                kept = 0
+                while kept < K and greedy(*rows[kept]) == drafts[kept]:
+                    kept += 1
+                spec += [anchor] + drafts[:kept]
+                anchor = greedy(*rows[kept])
+                p += kept + 1
+                rslot, bank = wbase + kept, 1 - bank
+                pending, commit = cand[kept], True
+                tot["cycles"] += 1
+            while not a.fast and len(spec) < a.new:
                 dr.write_inputs(anchor, p)
                 lap("draft inputs")
                 run("draft")

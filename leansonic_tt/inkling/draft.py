@@ -128,7 +128,19 @@ class Draft:
             out = torch.zeros(r, cw)
             out[:, :part.shape[0]] = part.T
             return out
-        self.fold = [lin(f"mk.fold{j}", lambda j=j: fold_chunk(j), (r, cw)) for j in range(nch)]
+        # the draft's vocabulary projections only steer which tokens get proposed (the verify step decides): bfp4
+        # (LSTT_INKLING_DRAFT_HEAD=bfp8 for the target's precision) halves their weight reads
+        hd = ttnn.bfloat4_b if os.environ.get("LSTT_INKLING_DRAFT_HEAD", "bfp4") == "bfp4" else wdtype
+        self.fold = [lin(f"mk.fold{j}", lambda j=j: fold_chunk(j), (r, cw), dt=hd) for j in range(nch)]
+        if hd == wdtype:
+            self.head = eng.lm_chunks
+        else:
+            def head_chunk(j):
+                part = lm_rows(j)
+                w_ = torch.zeros(H, cw)
+                w_[:, :part.shape[0]] = part.T
+                return w_
+            self.head = [lin(f"lm_head{j}", lambda j=j: head_chunk(j), (H, cw), dt=hd) for j in range(nch)]
 
         def fold_bias():
             b = torch.full((nch * cw,), -1e4)
@@ -160,7 +172,8 @@ class Draft:
 
     # ---------------------------------------------------------------------------------------------- helpers
     def _lin(self, lin):
-        fid = ttnn.MathFidelity.HiFi4 if lin.w.dtype == ttnn.bfloat16 else ttnn.MathFidelity.HiFi2
+        fid = {ttnn.bfloat16: ttnn.MathFidelity.HiFi4, ttnn.bfloat4_b: ttnn.MathFidelity.LoFi}.get(
+            lin.w.dtype, ttnn.MathFidelity.HiFi2)  # LoFi is exact for bfp4 weights x bf16
         lin.ck = ttnn.WormholeComputeKernelConfig(math_fidelity=fid, math_approx_mode=False,
                                                   fp32_dest_acc_en=True, packer_l1_acc=True)
         return lin
@@ -208,32 +221,45 @@ class Draft:
         return ttnn.rms_norm(acc, weight=ln, epsilon=self.eps, memory_config=L1)
 
     # ---------------------------------------------------------------------------------------------- host side
-    def write_commit_inputs(self, p0, n):
-        """Positions p0..p0+n-1 of the next commit (rows 0..n-1; the rest go to the scratch row)."""
+    @staticmethod
+    def _h(v, dt=ttnn.bfloat16, lay=ttnn.TILE_LAYOUT):
+        return ttnn.from_torch(v, dtype=dt, layout=lay)
+
+    @staticmethod
+    def put(pairs):
+        """Write host tensors made by the *_host methods: [(device tensor, host tensor)]."""
+        for t, h in pairs:
+            ttnn.copy_host_to_device_tensor(h, t)
+
+    def commit_host(self, p0, n):
+        """Inputs of a commit of positions p0..p0+n-1 (rows 0..n-1; the rest go to the scratch row)."""
         cos, sin = self._rope_tabs(list(range(p0, p0 + 32)))
-        put = lambda t, v, dt=ttnn.bfloat16, lay=ttnn.TILE_LAYOUT: ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(v, dtype=dt, layout=lay), t)
-        put(self.CCOS, cos.view(1, 32, 1, self.HD))
-        put(self.CSIN, sin.view(1, 32, 1, self.HD))
         pos = [p0 + j if j < n else self.scratch for j in range(32)]
-        put(self.CPOS, torch.tensor(pos, dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
         sel = torch.zeros(1, 1, 32, 32)
         sel[0, 0, 0, n - 1] = 1.0
-        put(self.CSEL, sel)
+        return [(self.CCOS, self._h(cos.view(1, 32, 1, self.HD))), (self.CSIN, self._h(sin.view(1, 32, 1, self.HD))),
+                (self.CPOS, self._h(torch.tensor(pos, dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)),
+                (self.CSEL, self._h(sel))]
 
-    def write_inputs(self, anchor, p0):
+    def pos_host(self, p0):
+        """Position inputs of a draft from anchor position p0."""
         B = self.B
         cos, sin = self._rope_tabs(list(range(p0, p0 + B)))
-        put = lambda t, v, dt=ttnn.bfloat16, lay=ttnn.TILE_LAYOUT: ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(v, dtype=dt, layout=lay), t)
-        put(self.COS, cos.view(1, B, 1, self.HD))
-        put(self.SIN, sin.view(1, B, 1, self.HD))
-        put(self.CUR, torch.tensor([p0 + B - 1], dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
         pos = [p0 + j if j < B else self.scratch for j in range(32)]
-        put(self.KPOS, torch.tensor(pos, dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
+        return [(self.COS, self._h(cos.view(1, B, 1, self.HD))), (self.SIN, self._h(sin.view(1, B, 1, self.HD))),
+                (self.CUR, self._h(torch.tensor([p0 + B - 1], dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)),
+                (self.KPOS, self._h(torch.tensor(pos, dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT))]
+
+    def tok_host(self, anchor):
         ids = torch.full((1, 32), self.V, dtype=torch.int32)
         ids[0, 0] = anchor
-        put(self.TOK, ids, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        return [(self.TOK, self._h(ids, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))]
+
+    def write_commit_inputs(self, p0, n):
+        self.put(self.commit_host(p0, n))
+
+    def write_inputs(self, anchor, p0):
+        self.put(self.pos_host(p0) + self.tok_host(anchor))
 
     # ---------------------------------------------------------------------------------------------- device
     def commit(self, feats):
@@ -291,16 +317,16 @@ class Draft:
             res = ttnn.add(res, d["dn"](a, out_mem=L1), memory_config=L1)
         return ttnn.rms_norm(res, weight=self.ln_final, epsilon=self.eps, memory_config=L1)
 
-    def forward(self, k):
-        """k <= 7 greedy drafts for positions p0 + 1 .. p0 + k: a list of k uint32 [1,1,1,1] device tensors."""
-        e = self.eng
+    def forward(self, k, out_tok=None):
+        """k <= 7 greedy drafts for positions p0 + 1 .. p0 + k: a list of k uint32 [1,1,1,1] device tensors.
+        out_tok (uint32 [1, 32], the target's verify input): set to [anchor, drafts, V...] on the device."""
         r = self.r
         hid = self.hidden()
-        xm = e.lm_chunks[0].xmem
-        hx = ttnn.to_memory_config(hid, xm)
-        # chunk outputs are padded past cw columns
+        hx = ttnn.to_memory_config(hid, self.head[0].xmem)
+        # chunk outputs are padded past cw columns; + fold_b once for every row
         base = ttnn.concat([ttnn.slice(lin(hx, out_mem=None), (0, 0, 0, 0), (1, 1, 32, self.cw), memory_config=DRAM)
-                            for lin in e.lm_chunks], dim=-1, memory_config=DRAM)  # [1,1,32,nch cw]: row i + 1 = depth i
+                            for lin in self.head], dim=-1, memory_config=DRAM)  # [1,1,32,nch cw]: row i + 1 = depth i
+        base = ttnn.add(base, self.fold_b, memory_config=DRAM)
         ctxh = ttnn.add(self.Lh(hid, out_mem=L1), ttnn.slice(self.FR, (0, 0, 0, 0), (1, 1, 1, 3 * r),
                                                              memory_config=L1), memory_config=L1)
         w1 = ttnn.reshape(ttnn.embedding(self.TOK, self.W1, layout=ttnn.TILE_LAYOUT, memory_config=L1),
@@ -331,9 +357,8 @@ class Draft:
             fold = ttnn.concat([ttnn.slice(lin(fx, out_mem=L1), (0, 0, 0, 0), (1, 1, 1, self.cw), memory_config=DRAM)
                                 for lin in self.fold], dim=-1, memory_config=DRAM)
             # vocabulary-wide rows live in DRAM (a row slice goes through row major: 400 KB pages)
-            lg = ttnn.add(ttnn.add(ttnn.slice(base, (0, 0, i + 1, 0), (1, 1, i + 2, self.nch * self.cw),
-                                              memory_config=DRAM), fold, memory_config=DRAM),
-                          self.fold_b, memory_config=DRAM)
+            lg = ttnn.add(ttnn.slice(base, (0, 0, i + 1, 0), (1, 1, i + 2, self.nch * self.cw), memory_config=DRAM),
+                          fold, memory_config=DRAM)
             # row major (one 400 KB page: DRAM) for argmax -> uint32 [1,1,1,1]
             idx = ttnn.argmax(ttnn.to_layout(lg, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM), dim=-1, keepdim=True)
             if self.dbg is not None:
@@ -342,4 +367,8 @@ class Draft:
             if i + 1 < k:
                 w1 = ttnn.reshape(ttnn.embedding(ttnn.reshape(idx, (1, 1)), self.W1, layout=ttnn.TILE_LAYOUT,
                                                  memory_config=L1), (1, 1, 1, r))
+        if out_tok is not None:  # [anchor, d_1..d_k, the padding of TOK]
+            parts = [ttnn.slice(self.TOK, (0, 0), (1, 1))] + [ttnn.reshape(x, (1, 1)) for x in outs] \
+                + [ttnn.slice(self.TOK, (0, k + 1), (1, 32))]
+            ttnn.copy(ttnn.concat(parts, dim=1), out_tok)
         return outs
