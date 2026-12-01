@@ -9,7 +9,8 @@
 // phase 3: phase 1's partial write, +1 on semaphore 0 of all nc cores, then phase 2 (G from the compute kernel).
 // RT: 0 phase, 1 part, 2 c, 3 nb, 4 NQ (<= 4), 5 use_ln, 6 tout, 7 inv_H, 8 eps (float bits), 9..12 outputs 0..3
 //     (AI_k without norm weights, else XN_k), 13 tout, 14 j0, 15 NT,
-//     16 nc (phase 3), 17.. NoC x, y of the nc cores
+//     16 nc (phase 3), 17.. NoC x, y of the nc cores (this token's group), then the token row t, the tokens T, the
+//     block-matrix page base (t * HT)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -117,14 +118,19 @@ void kernel_main() {
     CircularBuffer cw(9);
     const uint32_t nw = 2 * NQ + 1;
     cw.reserve_back(nw);
+    // a verify step's token t (phase 3, args after the NoC list): weights in row t -> outputs in row t (only that
+    // row is written), the block matrix to its own tiles
+    const uint32_t xa = phase == 3 ? 17 + 2 * get_arg_val<uint32_t>(16) : 0;
+    const uint32_t trow = phase == 3 ? get_arg_val<uint32_t>(xa) : 0, ntok = phase == 3 ? get_arg_val<uint32_t>(xa + 1) : 1;
+    const uint32_t tob = phase == 3 ? get_arg_val<uint32_t>(xa + 2) : 0;
     const uint32_t base = cw.get_write_ptr();
     volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     for (uint32_t i = 0; i < nw * 512; ++i) z[i] = 0;
     volatile tt_l1_ptr uint16_t* W = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
     for (uint32_t k = 0; k < NQ; ++k) {
         for (uint32_t j = 0; j < n; ++j) {
-            W[k * 1024 + elem_off(0, j)] = bf(w[k][j]);
-            W[(NQ + k) * 1024 + elem_off(0, j)] = bf(w[k][j] * r[k]);
+            W[k * 1024 + elem_off(trow, j)] = bf(w[k][j]);
+            W[(NQ + k) * 1024 + elem_off(trow, j)] = bf(w[k][j] * r[k]);
         }
     }
     for (uint32_t j = 0; j < n; ++j) W[2 * NQ * 1024 + elem_off(j, j)] = bf(j == nb ? f : 1.0f);
@@ -136,7 +142,20 @@ void kernel_main() {
             CircularBuffer& co = use_ln ? cxn : cai;
             const uint32_t addr = get_arg_val<uint32_t>(9 + k);
             co.wait_front(1);
-            if (k == 0) {
+            if (ntok > 1) {  // row trow only (other tokens' cores write the other rows)
+                for (uint32_t f = 0; f < 2; ++f) {
+                    const uint32_t o = (((trow >> 4) * 2 + f) * 256 + (trow & 15) * 16) * 2;
+                    if (k == 0) {
+                        noc.async_write(co, TensorAccessor(aO, addr), 32, {.offset_bytes = o}, {.page_id = j0 + j, .offset_bytes = o});
+                    } else if (k == 1) {
+                        noc.async_write(co, TensorAccessor(aO1, addr), 32, {.offset_bytes = o}, {.page_id = j0 + j, .offset_bytes = o});
+                    } else if (k == 2) {
+                        noc.async_write(co, TensorAccessor(aO2, addr), 32, {.offset_bytes = o}, {.page_id = j0 + j, .offset_bytes = o});
+                    } else {
+                        noc.async_write(co, TensorAccessor(aO3, addr), 32, {.offset_bytes = o}, {.page_id = j0 + j, .offset_bytes = o});
+                    }
+                }
+            } else if (k == 0) {
                 noc.async_write(co, TensorAccessor(aO, addr), 2048, {.offset_bytes = 0}, {.page_id = j0 + j});
             } else if (k == 1) {
                 noc.async_write(co, TensorAccessor(aO1, addr), 2048, {.offset_bytes = 0}, {.page_id = j0 + j});
@@ -151,7 +170,7 @@ void kernel_main() {
         if (tout) {
             const auto sT = TensorAccessor(aT, get_arg_val<uint32_t>(13));
             cto.wait_front(1);
-            noc.async_write(cto, sT, 2048, {.offset_bytes = 0}, {.page_id = j0 + j});
+            noc.async_write(cto, sT, 2048, {.offset_bytes = 0}, {.page_id = tob + j0 + j});
             noc.async_write_barrier();
             cto.pop_front(1);
         }

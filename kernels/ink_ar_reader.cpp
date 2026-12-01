@@ -7,7 +7,8 @@
 // CB 0 X, 1 NB, 2 QT, 3 SH, 4 P (phase 2, streamed), 6 LN (phase 2, streamed in (tile, query) order).
 // CT: accessors X (L1), NB (L1), QT (DRAM), C (DRAM), P (L1), LN (DRAM).
 // RT: 0 x, 1 nb tensor, 2 qt, 3 consts, 4 part, 5..7 ln0..2, 8 j0, 9 NT, 10 use_nb, 11 nb, 12 phase, 13 NC1, 14 NQ,
-//     15 use_ln
+//     15 use_ln; phase 3 also 16 SH page base (token t: t * maxnb), 17 NB page base (t * HT), 18 partial page
+//     base (t * NC1): one copy of the cores per token of a verify step
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -41,7 +42,10 @@ void kernel_main() {
         }
     }
     cs.reserve_back(1);
-    noc.async_read(sC, cs, TB, {.page_id = nb}, {.offset_bytes = 0});
+    // a verify step's token t (phase 3): SH page t * maxnb + nb maps x row t to row nb; NB / partials of token t
+    const uint32_t shb = phase == 3 ? get_arg_val<uint32_t>(16) : 0, nbb = phase == 3 ? get_arg_val<uint32_t>(17) : 0;
+    const uint32_t pbb = phase == 3 ? get_arg_val<uint32_t>(18) : 0;
+    noc.async_read(sC, cs, TB, {.page_id = shb + nb}, {.offset_bytes = 0});
     cx.reserve_back(NT);
     cq.reserve_back(NT);
     for (uint32_t j = 0; j < NT; ++j) {
@@ -50,7 +54,7 @@ void kernel_main() {
     }
     if (use_nb) {
         cn.reserve_back(NT);
-        for (uint32_t j = 0; j < NT; ++j) noc.async_read(sN, cn, TB, {.page_id = j0 + j}, {.offset_bytes = j * TB});
+        for (uint32_t j = 0; j < NT; ++j) noc.async_read(sN, cn, TB, {.page_id = nbb + j0 + j}, {.offset_bytes = j * TB});
     }
     noc.async_read_barrier();
     cs.push_back(1);
@@ -64,7 +68,7 @@ void kernel_main() {
             const uint32_t m = NC1 - i < PB ? NC1 - i : PB;
             cp.reserve_back(m);
             for (uint32_t t = 0; t < m; ++t)
-                noc.async_read(sP, cp, 4096, {.page_id = i + t}, {.offset_bytes = t * 4096});
+                noc.async_read(sP, cp, 4096, {.page_id = pbb + i + t}, {.offset_bytes = t * 4096});
             noc.async_read_barrier();
             cp.push_back(m);
         }
