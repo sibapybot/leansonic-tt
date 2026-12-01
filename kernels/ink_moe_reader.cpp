@@ -8,7 +8,9 @@
 // CT: 0 B, 1 NBUF, 2 MAXF (weight ring), then accessors X (L1), IDS (L1, uint16 [1,1,1,8]), WCOL (L1, [1,8,1,1]
 //     bf16 tiles), GATHER (L1 [32, 1152]).
 // RT: 0 x, 1 ids, 2 wcol, 3 gu base, 4 dn base, 5 c, 6 gather, 7 page bytes (bfp8), 8 stage (debug: 3 = all),
-//     9 ncores, 10.. NoC (x, y) of every core
+//     9 ncores, 10.. NoC (x, y) of every core, then the expert selection mode and its parameter (see below).
+// The n selected experts are compacted (rows 0..n-1 of the act / SEL tiles); n -> CB 6 (compute), semaphore 2
+// (writer).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -18,6 +20,19 @@
 constexpr uint32_t K = 8, KT = 72, IT = 36;
 
 uint32_t g_stage = 3;
+
+FORCE_INLINE float u2f(uint32_t b) {
+    float f;
+    __builtin_memcpy(&f, &b, 4);
+    return f;
+}
+FORCE_INLINE float bf2f(uint16_t b) { return u2f((uint32_t)b << 16); }
+FORCE_INLINE uint16_t f2bf(float f) {
+    uint32_t b;
+    __builtin_memcpy(&b, &f, 4);
+    b += 0x7FFFu + ((b >> 16) & 1u);
+    return (uint16_t)(b >> 16);
+}
 
 // Weight blocks of B tiles into a ring of NBUF blocks (CB 1 = NBUF * B pages), up to MAXF blocks in flight, each
 // read under its own NoC transaction id (as ttnn's DRAM-sharded matmul reader): reads of the next blocks overlap
@@ -76,12 +91,72 @@ void kernel_main() {
     noc.async_read_barrier();
     cx.push_back(KT);
     volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sb);
+    volatile tt_l1_ptr uint16_t* wv = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sb + 64);
+    // expert selection (RT after the NoC list: mode, param): 0 all K (as routed), 1 the param largest weights,
+    // 2 the fewest largest weights reaching param (float bits) of the weight sum; kept weights rescaled to the
+    // routed sum (= the model's normalization over the kept set), kept in routed order
+    const uint32_t ncores = get_arg_val<uint32_t>(9);
+    const uint32_t mode = get_arg_val<uint32_t>(10 + 2 * ncores), prm = get_arg_val<uint32_t>(11 + 2 * ncores);
     uint32_t e_[K];
-    for (uint32_t k = 0; k < K; ++k) e_[k] = ids[k];
+    uint16_t wb[K];
+    uint32_t n = 0;
+    if (mode == 0) {
+        for (uint32_t k = 0; k < K; ++k) {
+            e_[k] = ids[k];
+            wb[k] = wv[k * 16];
+        }
+        n = K;
+    } else {
+        float wf[K], total = 0.0f;
+        uint32_t ord[K];
+        for (uint32_t k = 0; k < K; ++k) {
+            wf[k] = bf2f(wv[k * 16]);
+            total += wf[k];
+            ord[k] = k;
+        }
+        for (uint32_t i = 0; i < K; ++i)  // indices by weight, descending
+            for (uint32_t j = i + 1; j < K; ++j)
+                if (wf[ord[j]] > wf[ord[i]]) {
+                    const uint32_t t = ord[i];
+                    ord[i] = ord[j];
+                    ord[j] = t;
+                }
+        uint32_t keep = K;
+        if (mode == 1) {
+            keep = prm < K ? (prm > 0 ? prm : 1) : K;
+        } else {
+            const float thr = u2f(prm) * total;
+            float acc = 0.0f;
+            keep = 0;
+            while (keep < K && acc < thr) acc += wf[ord[keep++]];
+        }
+        bool kp[K];
+        float ks = 0.0f;
+        for (uint32_t k = 0; k < K; ++k) kp[k] = false;
+        for (uint32_t i = 0; i < keep; ++i) {
+            kp[ord[i]] = true;
+            ks += wf[ord[i]];
+        }
+        const float sc = total / ks;
+        for (uint32_t k = 0; k < K; ++k)
+            if (kp[k]) {
+                e_[n] = ids[k];
+                wb[n] = f2bf(wf[k] * sc);
+                ++n;
+            }
+    }
+    // n -> the writer (semaphore 2 = n + 1, this core) and the compute (CB 6, word 0)
+    {
+        CircularBuffer cn(6);
+        cn.reserve_back(1);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cn.get_write_ptr()) = n;
+        cn.push_back(1);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)) = n + 1;
+    }
     // gate_up weights (72 tiles per half: 6 blocks)
     Ring ring(cw, pb);
     const uint32_t first = (c / 4) % 2;  // half read first: about half of the cores on each bank of a pair at a time
-    for (uint32_t k = 0; k < K; ++k) {
+    for (uint32_t k = 0; k < n; ++k) {
         for (uint32_t hh = 0; hh < 2; ++hh) {
             const uint32_t h = hh ^ first;
             const uint32_t bank = c % 4 + 4 * h, slot = c / 4;
@@ -98,8 +173,7 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cs.get_write_ptr());
         for (uint32_t i = 0; i < K * 512; ++i) z[i] = 0;
         volatile tt_l1_ptr uint16_t* s = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cs.get_write_ptr());
-        volatile tt_l1_ptr uint16_t* w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sb + 64);
-        for (uint32_t k = 0; k < K; ++k) s[k * 1024 + k] = w[k * 16];
+        for (uint32_t k = 0; k < n; ++k) s[k * 1024 + k] = wb[k];
     }
     cs.push_back(K);
     // down weights of the first expert, prefetched while the act tiles are made (MAXF - 1 blocks: none pushed, so
@@ -124,7 +198,7 @@ void kernel_main() {
     noc.async_read_barrier();
     cd.push_back(IT);
     // down weights (36 tiles per half: 3 blocks; the first MAXF - 1 blocks of expert 0 are in flight already)
-    for (uint32_t k = 0; k < K; ++k) {
+    for (uint32_t k = 0; k < n; ++k) {
         for (uint32_t hh = 0; hh < 2; ++hh) {
             const uint32_t h = hh ^ first;
             const uint32_t bank = c % 4 + 4 * h, slot = c / 4;

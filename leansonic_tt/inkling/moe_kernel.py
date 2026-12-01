@@ -57,11 +57,17 @@ class InkMoE:
         self.NC = len(self.coords)
         assert self.NC == I // 32 and len(set(self.coords)) == self.NC
         self.wdtype = wdtype
+        # decode expert selection among the K routed (kernels/ink_moe_reader.cpp): LSTT_INKLING_MOE_TOPK=k (the k
+        # largest weights) or LSTT_INKLING_MOE_TOPP=p (the fewest largest weights reaching p of the sum); kept
+        # weights renormalized to the routed sum. Default: all K, bit-identical to the routing.
+        tk, tp = env("INKLING_MOE_TOPK", ""), env("INKLING_MOE_TOPP", "")
+        self.select = (1, int(tk)) if tk else (2, fbits(float(tp))) if tp else (0, 0)
         self.pb = {ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}[wdtype]  # bytes per weight tile
         cores = _cores(self.coords)
         bf, b8 = ttnn.bfloat16, wdtype
         self.cbs = [_cbd(cores, 0, 72, bf), _cbd(cores, 1, ring[0] * ring[1], b8), _cbd(cores, 2, 36, bf), _cbd(cores, 3, K, bf),
-                    _cbd(cores, 4, 2, bf), _cbd(cores, 5, 2, bf), _cbd(cores, 7, 1, bf), _cbd(cores, 8, 1, bf),
+                    _cbd(cores, 4, 2, bf), _cbd(cores, 5, 2, bf), _cbd(cores, 6, 1, bf), _cbd(cores, 7, 1, bf),
+                    _cbd(cores, 8, 1, bf),
                     _cbd(cores, 9, 1, bf), _cbd(cores, 10, 1, bf), _cbd(cores, 11, 2 * K, bf),
                     _cbd(cores, 16, 2, bf)]
         c = ttnn.ComputeConfigDescriptor()
@@ -137,12 +143,14 @@ class InkMoE:
         nocxy = [v for n in self.noc for v in (n.x, n.y)]
         for c, xy in enumerate(self.coords):
             r_rt.append((xy, [x.buffer_address(), ids.buffer_address(), wcol.buffer_address(), gu.buffer_address(),
-                              dn.buffer_address(), c, self.gather.buffer_address(), self.pb, stage, self.NC] + nocxy))
+                              dn.buffer_address(), c, self.gather.buffer_address(), self.pb, stage, self.NC] + nocxy
+                         + list(self.select)))
             c_rt.append((xy, [fbits(1.0 / self.gc), fbits(1.0 / self.uc), stage, (c // 4) % 2]))
             w_rt.append((xy, [self.gather.buffer_address(), self.out.buffer_address(), c, self.noc[0].x, self.noc[0].y,
                               self.NC, 0, 0, 0, 0, 0, stage]))
         sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0),
-                ttnn.SemaphoreDescriptor(id=1, core_ranges=cores, initial_value=0)]
+                ttnn.SemaphoreDescriptor(id=1, core_ranges=cores, initial_value=0),
+                ttnn.SemaphoreDescriptor(id=2, core_ranges=cores, initial_value=0)]
         prog = ttnn.ProgramDescriptor(kernels=[
             Kd("ink_moe_reader.cpp", r_ct, r_rt, ttnn.ReaderConfigDescriptor()),
             Kd("ink_moe_writer.cpp", w_ct, w_rt, ttnn.WriterConfigDescriptor()),
