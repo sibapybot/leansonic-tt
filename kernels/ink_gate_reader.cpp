@@ -10,7 +10,7 @@
 // Semaphores 0 ARRIVE (core 0), 1 GO.  CT: accessors H, M, D, FG, SC.
 // RT: 0 h, 1 m, 2 d, 3 fg, 4 sc, 5 c, 6 first V tile, 7 is m, 8 first D row tile, 9 KT, 10 RT, 11 j0, 12 CPT, 13 NCOL,
 //     14 HT, 15 NC, 16.. NoC (x, y) of every core, then NG and (m, d, fg) of each of the NG gates (same h; one
-//     barrier for all: PA / DENSE hold RT + 1 tiles per gate)
+//     barrier for all: PA / DENSE hold RT + 1 tiles per gate), then T (tokens in rows 0..T-1; DENSE per token)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -89,24 +89,31 @@ void kernel_main() {
         for (uint32_t j = 0; j < CPT; ++j)
             noc.async_read(sM, cm, TB, {.page_id = j0 + j}, {.offset_bytes = (g * CPT + j) * TB});
     }
-    // dense tiles zeroed (rows of absent cores must be finite) and the selectors, while phase A runs
-    cdn.reserve_back(NG * PT);
+    // tokens (rows 0..T-1 of h / m: a verify step): dense tiles per (token, gate), selectors per token (row t)
+    const uint32_t T = get_arg_val<uint32_t>(GA + 1 + 3 * NG);
+    // dense tiles: rows of absent cores (NC..31) zeroed (they must be finite); rows < NC are overwritten whole
+    // (64-byte face rows, the ss tiles too), while phase A runs
+    cdn.reserve_back(T * NG * PT);
     const uint32_t dn = cdn.get_write_ptr();
-    {
-        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dn);
-        for (uint32_t i = 0; i < NG * PT * 1024; ++i) z[i] = 0;
-    }
-    csel.reserve_back(2);
+    for (uint32_t i = 0; i < T * NG * PT; ++i)
+        for (uint32_t r = NC; r < 32; ++r)
+            for (uint32_t f = 0; f < 2; ++f) {
+                volatile tt_l1_ptr uint32_t* z =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dn + i * 4096 + (r >> 4) * 2048 + f * 1024 + (r & 15) * 64);
+                for (uint32_t w = 0; w < 16; ++w) z[w] = 0;
+            }
+    csel.reserve_back(2 * T);
     {
         volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(csel.get_write_ptr());
-        for (uint32_t i = 0; i < 2 * 512; ++i) z[i] = 0;
+        for (uint32_t i = 0; i < 2 * T * 512; ++i) z[i] = 0;
         volatile tt_l1_ptr uint16_t* s = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(csel.get_write_ptr());
-        for (uint32_t r = 0; r < NC; ++r) {  // row 0, column r (faces 0 / 1)
-            const uint32_t idx = (r >> 4) * 256 + (r & 15);
-            s[(r < NC / 2 ? 0 : 1024) + idx] = 0x3F80;  // 1.0
-        }
+        for (uint32_t t = 0; t < T; ++t)
+            for (uint32_t r = 0; r < NC; ++r) {  // SEL_t (h cores / m cores): row t, column r
+                const uint32_t idx = ((t >> 4) * 2 + (r >> 4)) * 256 + (t & 15) * 16 + (r & 15);
+                s[(2 * t + (r < NC / 2 ? 0 : 1)) * 1024 + idx] = 0x3F80;  // 1.0
+            }
     }
-    csel.push_back(2);
+    csel.push_back(2 * T);
     noc.async_read_barrier();
     cf.push_back(NG * 2 * RT * CPT);
     ch.push_back(CPT);
@@ -118,18 +125,24 @@ void kernel_main() {
     for (uint32_t r = 0; r < NC; ++r) {
         const uint32_t x = get_arg_val<uint32_t>(XY + 2 * r), y = get_arg_val<uint32_t>(XY + 2 * r + 1);
         const uint32_t drow = (r >> 4) * 2048 + (r & 15) * 64;  // row r: face 0 / 2, (face 1 / 3 at + 1024)
-        for (uint32_t g = 0; g < NG; ++g) {
-            const uint32_t gb = g * PT * 4096;
-            for (uint32_t k = 0; k < RT; ++k) {
+        for (uint32_t t = 0; t < T; ++t) {  // row t of the partials -> row r of DENSE (t, g)
+            const uint32_t srow = (t >> 4) * 2048 + (t & 15) * 64;
+            for (uint32_t g = 0; g < NG; ++g) {
+                const uint32_t gb = g * PT * 4096, db = (t * NG + g) * PT * 4096;
+                for (uint32_t k = 0; k < RT; ++k) {
+                    for (uint32_t f = 0; f < 2; ++f)
+                        noc_async_read(get_noc_addr(x, y, pa + gb + k * 4096 + srow + f * 1024),
+                                       dn + db + k * 4096 + drow + f * 1024, 64);
+                }
+                // ss at [t][0] (the whole row: the rest of the reduce output is 0)
                 for (uint32_t f = 0; f < 2; ++f)
-                    noc_async_read(get_noc_addr(x, y, pa + gb + k * 4096 + f * 1024),
-                                   dn + gb + k * 4096 + drow + f * 1024, 64);
+                    noc_async_read(get_noc_addr(x, y, pa + gb + RT * 4096 + srow + f * 1024),
+                                   dn + db + RT * 4096 + drow + f * 1024, 64);
             }
-            noc_async_read(get_noc_addr(x, y, pa + gb + RT * 4096), dn + gb + RT * 4096 + drow, 16);  // ss at [0][0]
         }
     }
     noc_async_read_barrier();
-    cdn.push_back(NG * PT);
+    cdn.push_back(T * NG * PT);
     // final round (released once every writer has written its outputs)
     if (c == 0) release(NC, 2, XY);
 }

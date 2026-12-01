@@ -118,6 +118,14 @@ class InkGate1:
         cc = _cores(self.coords)
         KT, RT, CPT = self.KT, self.RT, self.CPT
         G = self.MAXG = 3  # gates per program (call multi): the CBs hold all of them
+        MT = self.MT = 4  # tokens of a verify step (DENSE and the selectors per token)
+        self.cbs_t = lambda T: [
+            _cbd(cc, 0, G * KT, bf), _cbd(cc, 1, G * KT * RT, bf), _cbd(cc, 2, 1, bf), _cbd(cc, 3, KT, bf),
+            _cbd(cc, 4, G * (RT + 1), f32), _cbd(cc, 5, G * 2 * RT * CPT, bf), _cbd(cc, 6, CPT, bf),
+            _cbd(cc, 7, G * CPT, bf), _cbd(cc, 8, T * G * (RT + 1), f32), _cbd(cc, 9, 2 * T, bf),
+            _cbd(cc, 10, 2, f32), _cbd(cc, 11, G * RT, bf), _cbd(cc, 12, 2, bf), _cbd(cc, 13, 2, f32),
+            _cbd(cc, 16, 2, bf)]
+        assert MT <= 32
         self.cbs = [_cbd(cc, 0, G * KT, bf), _cbd(cc, 1, G * KT * RT, bf), _cbd(cc, 2, 1, bf), _cbd(cc, 3, KT, bf),
                     _cbd(cc, 4, G * (RT + 1), f32), _cbd(cc, 5, G * 2 * RT * CPT, bf), _cbd(cc, 6, CPT, bf),
                     _cbd(cc, 7, G * CPT, bf), _cbd(cc, 8, G * (RT + 1), f32), _cbd(cc, 9, 2, bf), _cbd(cc, 10, 2, f32),
@@ -140,10 +148,12 @@ class InkGate1:
         out = self.out[kind] if out is None else out
         return self.multi(h, [m], [D], [FG], [out], [orow])[0]
 
-    def multi(self, h, ms, Ds, FGs, outs, orows):
+    def multi(self, h, ms, Ds, FGs, outs, orows, ntok=1, rstep=1):
         """Up to MAXG gates of the same h in one program (one barrier): gate g mixes h with ms[g] (weights Ds[g],
         FGs[g]) into outs[g] (row orows[g], 0 = whole tiles; written in gate order). The m / D / FG / out tensors of
-        the gates must share their layouts (one accessor each)."""
+        the gates must share their layouts (one accessor each).
+        ntok > 1 (a verify step): tokens in rows 0..ntok-1 of h / m; token t of gate g -> row orows[g] + t * rstep
+        (whole tiles when orows[g] == 0 and rstep == 1, else row writes: outs in L1)."""
         NG = len(ms)
         assert 1 <= NG <= self.MAXG and len(Ds) == len(FGs) == len(outs) == len(orows) == NG
         m, D, FG, out = ms[0], Ds[0], FGs[0], outs[0]
@@ -163,10 +173,10 @@ class InkGate1:
             j0 = c * CPT
             r_rt.append((xy, [h.buffer_address(), m.buffer_address(), D.buffer_address(), FG.buffer_address(),
                               self.sc.buffer_address(), c, t0, is_m, c * KT, KT, RT, j0, CPT, 2 * HT, HT, NC] + nocxy
-                         + [NG] + [t.buffer_address() for g in range(NG) for t in (ms[g], Ds[g], FGs[g])]))
-            c_rt.append((xy, [KT, RT, CPT, fbits(1.0 / self.H), fbits(self.eps), NG]))
+                         + [NG] + [t.buffer_address() for g in range(NG) for t in (ms[g], Ds[g], FGs[g])] + [ntok]))
+            c_rt.append((xy, [KT, RT, CPT, fbits(1.0 / self.H), fbits(self.eps), NG, ntok]))
             w_rt.append((xy, [out.buffer_address(), j0, CPT, RT, self.noc[0].x, self.noc[0].y, orows[0], NG]
-                         + [v for g in range(NG) for v in (outs[g].buffer_address(), orows[g])]))
+                         + [v for g in range(NG) for v in (outs[g].buffer_address(), orows[g])] + [ntok, rstep]))
         sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0),
                 ttnn.SemaphoreDescriptor(id=1, core_ranges=cores, initial_value=0)]
         prog = ttnn.ProgramDescriptor(kernels=[
@@ -174,7 +184,7 @@ class InkGate1:
             K("ink_gate_writer.cpp", ttnn.TensorAccessorArgs(out).get_compile_time_args(), w_rt,
               ttnn.WriterConfigDescriptor()),
             K("ink_gate_compute.cpp", [], c_rt, self.ccfg),
-        ], semaphores=sems, cbs=self.cbs)
+        ], semaphores=sems, cbs=self.cbs if ntok == 1 else self.cbs_t(ntok))
         seen, ins = set(), []
         for t in [h] + list(ms) + list(Ds) + list(FGs) + [self.sc] + list(outs):
             if id(t) not in seen:

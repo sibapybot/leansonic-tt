@@ -3,7 +3,7 @@
 //   sums: SEL_h / SEL_m @ DENSE -> z_h, z_m (row 0), ss_h, ss_m ([0][0]);  r = rsqrt(ss / H + eps)
 //   z = z_h r_h + z_m r_m -> CB 11 (bf16);  f, g = tanh(z @ [F | G]);  out = h - f h + g m -> CB 16
 // NG gates (same h) in one program: phase A for each, the sums for each, phase B for each (CBs hold all NG).
-// RT: 0 KT, 1 RT, 2 CPT, 3 1/H, 4 eps (float bits), 5 NG
+// RT: 0 KT, 1 RT, 2 CPT, 3 1/H, 4 eps (float bits), 5 NG, 6 T (tokens in rows 0..T-1)
 #include <stdint.h>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -44,6 +44,7 @@ FORCE_INLINE void done() {
 void kernel_main() {
     const uint32_t KT = get_arg_val<uint32_t>(0), RT = get_arg_val<uint32_t>(1), CPT = get_arg_val<uint32_t>(2);
     const uint32_t inv_h = get_arg_val<uint32_t>(3), eps = get_arg_val<uint32_t>(4), NG = get_arg_val<uint32_t>(5);
+    const uint32_t T = get_arg_val<uint32_t>(6);  // tokens: row t of z / r from SEL_t and token t's DENSE tiles
     const uint32_t PT = RT + 1;
     compute_kernel_hw_startup(c_D, c_V, c_PA);
     // ---- phase A, gate by gate: PA tiles g * PT + (0..RT-1: z, RT: ss)
@@ -88,18 +89,20 @@ void kernel_main() {
     }
     cb_pop_front(c_SC, 1);
     // ---- sums over the cores, per gate: r (2 tiles) and z (RT tiles) of gate g -> CB 10 / 11 in gate order
-    cb_wait_front(c_SEL, 2);
-    cb_wait_front(c_DN, NG * PT);
+    cb_wait_front(c_SEL, 2 * T);
+    cb_wait_front(c_DN, T * NG * PT);
     for (uint32_t g = 0; g < NG; ++g) {
-        const uint32_t b = g * PT;
-        tile_regs_acquire();  // ss_h, ss_m -> r_h, r_m
+        tile_regs_acquire();  // ss_h, ss_m -> r_h, r_m (row t: token t)
         fill_tile_init();
         fill_tile(0, 0.0f);
         fill_tile(1, 0.0f);
         reconfig_data_format(c_DN, c_SEL);
         matmul_init(c_SEL, c_DN, 0);
-        matmul_tiles(c_SEL, c_DN, 0, b + RT, 0);
-        matmul_tiles(c_SEL, c_DN, 1, b + RT, 1);
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t b = (t * NG + g) * PT;
+            matmul_tiles(c_SEL, c_DN, 2 * t, b + RT, 0);
+            matmul_tiles(c_SEL, c_DN, 2 * t + 1, b + RT, 1);
+        }
         binop_with_scalar_tile_init();
         mul_unary_tile(0, inv_h);
         mul_unary_tile(1, inv_h);
@@ -120,18 +123,21 @@ void kernel_main() {
             fill_tile(1, 0.0f);
             reconfig_data_format(c_DN, c_SEL);
             matmul_init(c_SEL, c_DN, 0);
-            matmul_tiles(c_SEL, c_DN, 0, b + k, 0);
-            matmul_tiles(c_SEL, c_DN, 1, b + k, 1);
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t b = (t * NG + g) * PT;
+                matmul_tiles(c_SEL, c_DN, 2 * t, b + k, 0);
+                matmul_tiles(c_SEL, c_DN, 2 * t + 1, b + k, 1);
+            }
             done();
             pack_to(0, c_ZT);
             pack_to(1, c_ZT);
             tile_regs_release();
             cb_wait_front(c_ZT, 2);
-            tile_regs_acquire();  // z = z_h r_h + z_m r_m
+            tile_regs_acquire();  // z = z_h r_h + z_m r_m (r per row: column 0 of R)
             reconfig_data_format(c_ZT, c_R);
-            mul_bcast_scalar_init(c_ZT, c_R);
-            mul_tiles_bcast_scalar(c_ZT, c_R, 0, 0, 0);
-            mul_tiles_bcast_scalar(c_ZT, c_R, 1, 1, 1);
+            mul_bcast_cols_init(c_ZT, c_R);
+            mul_tiles_bcast_cols(c_ZT, c_R, 0, 0, 0);
+            mul_tiles_bcast_cols(c_ZT, c_R, 1, 1, 1);
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
             done();
@@ -141,8 +147,8 @@ void kernel_main() {
         }
         cb_pop_front(c_R, 2);
     }
-    cb_pop_front(c_DN, NG * PT);
-    cb_pop_front(c_SEL, 2);
+    cb_pop_front(c_DN, T * NG * PT);
+    cb_pop_front(c_SEL, 2 * T);
     // ---- phase B, gate by gate: out_g = h - f h + g m_g -> CB 16 (gate order, CPT tiles each)
     cb_wait_front(c_Z, NG * RT);
     cb_wait_front(c_F, NG * 2 * RT * CPT);
