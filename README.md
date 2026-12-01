@@ -93,6 +93,17 @@ $PY tools/inkling_check.py --prefill --traced --gen 16
 $PY tools/bench.py
 ```
 
+### 投機的デコード（オプトイン）
+
+`LSTT_INKLING_SPEC=1` を付けてサーバを起動すると、greedy リクエスト（temperature 0）で投機的デコードを使います。
+ドラフトは同梱の DSpark（`mtp.safetensors`、3 層）と n-gram サフィックスで、1 サイクルごとに安い方を選びます
+（`spec_policy.py`）。検証ステップは 2〜4 トークンを一度に通し、各行がトークン単位の decode とビット一致します。
+このため出力は通常の greedy decode と同じです。会話ベンチ（`tools/inkling_spec_serve_check.py`、12 返答）では
+12/12 が一致し、通常 33.0 tok/s に対して投機 41.9 tok/s（1.27×）でした。サンプリングするリクエストは通常の
+decode で処理されます。
+
+ドラフトのコンテキスト（KV、特徴量）とコンボリューション履歴のスロット用に L1 / DRAM を追加で使うため、既定ではオフです。
+
 重みキャッシュは初回に `LSTT_INKLING_CACHE`（既定: 隣に `tsugumi-cache/inkling` があればそれ、なければ
 `cache/inkling`）へ変換されます。環境変数は `LSTT_*`（tsugumi の `TSUGUMI_*` も読みます）。
 
