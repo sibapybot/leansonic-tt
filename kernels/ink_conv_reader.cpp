@@ -4,7 +4,7 @@
 // CB 0 X, 1 HIST, 2 TAPS, 3 B, 4 consts (E0, ONES0, SHIFT), 7 scratch.  CT: accessors X (L1), HIST (DRAM),
 // TAPS (DRAM), B (L1), C (DRAM), WCOL (L1).  RT: 0 x, 1 hist, 2 taps, 3 b, 4 consts, 5 j0, 6 NT, 7 use_b,
 // 8 moe (K experts, 0 = off), 9 wcol, 10 column tiles of DN / of a history slot (C / 32), 11 token t, 12 tokens T
-// (> 1: a verify step, one copy of the cores per token: see below; not with moe), 13 ACC (DRAM int32: the history
+// (> 1: a verify step: see below; not with moe), 13 ACC (DRAM int32: the history
 // slot to read, the first slot to write)
 // MoE mode (the post-MLP conv): X = DN [1, K, 32, C] (row 0 of each expert slot): tile j of X is built dense,
 // row k = row 0 of DN tile (k, j0 + j), and E0 is replaced by W (row 0, col k = routing weight k, from row 0 of
@@ -57,33 +57,26 @@ void kernel_main() {
         for (uint32_t i = 0; i < 3; ++i) noc.async_read(sC, cc, TB, {.page_id = i}, {.offset_bytes = i * TB});
     }
     const uint32_t tok = get_arg_val<uint32_t>(11), ntok = get_arg_val<uint32_t>(12);
-    if (ntok > 1) {  // token tok of a verify step: X row 0 = x row tok, HIST rows 1..3 = its lags, B row 0 = b row tok
+    if (ntok > 1) {  // a verify step: every token on these cores; per token t and tile j: A (rows 0..3 = x_t and
+        // its lags: the block's earlier tokens, else the history slot ACC[0]) -> CB 1 (j * T + t), B row 0 = b row t
+        // -> CB 3; X is not needed (A is built here: the compute's A = HIST + E0 X gives the same values)
         auto face_off = [](uint32_t row, uint32_t f) { return (((row >> 4) * 2 + f) * 256 + (row & 15) * 16) * 2; };
-        ch.reserve_back(NT);
+        const uint32_t T = ntok;
+        ch.reserve_back(NT * T);
         ct.reserve_back(NT);
         cs.reserve_back(3 * NT + 1);
-        if (use_b) cb.reserve_back(NT);
-        const uint32_t xb = cx.get_write_ptr(), hb = ch.get_write_ptr(), bb = cb.get_write_ptr();
-        const uint32_t sb = cs.get_write_ptr();
-        // only row 0 of X / B and rows 0..3 of HIST matter (y = row 0 of ONES0 (A * TAPS), A = HIST + E0 X; rows >= 4
-        // of the new history are never read): HIST row 0 must be 0, the rest is overwritten below
-        for (uint32_t j = 0; j < NT; ++j)
-            for (uint32_t f = 0; f < 2; ++f)
-                for (uint32_t i = 0; i < 8; ++i)
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hb + j * TB + face_off(0, f))[i] = 0;
-        // the history slots (ACC: DRAM int32 [read slot, first write slot]; slot s = rows 32 s..): read ACC[0], the
-        // writer writes token tok's new history to slot ACC[1] + tok (semaphore 1 = that slot + 1)
+        if (use_b) cb.reserve_back(NT * T);
+        const uint32_t hb = ch.get_write_ptr(), bb = cb.get_write_ptr(), sb = cs.get_write_ptr();
         const uint32_t accb = sb + 3 * NT * TB;
         noc_async_read(get_noc_addr_from_bank_id<true>(0, get_arg_val<uint32_t>(13)), accb, 32);
         noc_async_read_barrier();
         volatile tt_l1_ptr uint32_t* acc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(accb);
-        const uint32_t CTA = get_arg_val<uint32_t>(10);  // column tiles of a slot
+        const uint32_t CTA = get_arg_val<uint32_t>(10);  // column tiles of a history slot
         const uint32_t rpo = acc[0] * CTA;
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)) = acc[1] + tok + 1;
-        // whole tiles into the scratch (X / B may be DRAM: 32-byte reads at odd rows are not 64-byte aligned):
-        // CB 7 = [old history NT | X NT | B NT | ACC]
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)) = acc[1] + 1;  // the writer's first slot
+        // whole tiles (X / B may be DRAM: 32-byte reads at odd rows are not 64-byte aligned): CB 7 = [hist | X | B]
         for (uint32_t j = 0; j < NT; ++j) {
-            noc.async_read(sH, cs, TB, {.page_id = rpo + j0 + j}, {.offset_bytes = j * TB});  // the old history
+            noc.async_read(sH, cs, TB, {.page_id = rpo + j0 + j}, {.offset_bytes = j * TB});
             noc.async_read(sT, ct, TB, {.page_id = j0 + j}, {.offset_bytes = j * TB});
             noc.async_read(sX, cs, TB, {.page_id = j0 + j}, {.offset_bytes = (NT + j) * TB});
             if (use_b) noc.async_read(sB, cs, TB, {.page_id = j0 + j}, {.offset_bytes = (2 * NT + j) * TB});
@@ -99,16 +92,18 @@ void kernel_main() {
         auto at = [&](uint32_t base, uint32_t r) { return base + face_off(r, 0); };
         for (uint32_t j = 0; j < NT; ++j) {
             const uint32_t xs = sb + (NT + j) * TB, bs = sb + (2 * NT + j) * TB;
-            row(at(xb + j * TB, 0), at(xs, tok));  // X row 0 = x row tok
-            if (use_b) row(at(bb + j * TB, 0), at(bs, tok));
-            for (uint32_t l = 1; l <= 3; ++l)  // lag l: the block's token tok - l, else old history row l - tok
-                row(at(hb + j * TB, l), l <= tok ? at(xs, tok - l) : at(sb + j * TB, l - tok));
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t a = hb + (j * T + t) * TB;  // rows >= 4 are never read (y = row 0 of ONES0 (A * TAPS))
+                row(at(a, 0), at(xs, t));
+                for (uint32_t l = 1; l <= 3; ++l)
+                    row(at(a, l), l <= t ? at(xs, t - l) : at(sb + j * TB, l - t));
+                if (use_b) row(at(bb + (j * T + t) * TB, 0), at(bs, t));
+            }
         }
         cc.push_back(3);
-        cx.push_back(NT);
-        ch.push_back(NT);
+        ch.push_back(NT * T);
         ct.push_back(NT);
-        if (use_b) cb.push_back(NT);
+        if (use_b) cb.push_back(NT * T);
         return;
     }
     ch.reserve_back(NT);

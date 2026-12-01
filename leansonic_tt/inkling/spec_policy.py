@@ -41,7 +41,7 @@ class SuffixDrafter:
 class DraftPolicy:
     def __init__(self, K=3, verify_ms=None, draft_ms=None, fixed_ms=1.3, alpha=0.1):
         self.K = K
-        self.verify_ms = verify_ms or {2: 34.7, 3: 41.0, 4: 46.2}
+        self.verify_ms = verify_ms or {2: 34.9, 3: 40.9, 4: 45.1}
         self.draft_ms = draft_ms or {1: 3.65, 2: 4.43, 3: 5.22}
         self.fixed_ms, self.alpha = fixed_ms, alpha
         # conditional acceptance per depth; suffix matches in two tiers (n >= 4: long, else short)

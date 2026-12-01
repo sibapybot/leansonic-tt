@@ -1,6 +1,6 @@
 // Inkling decode: short conv + residual — compute. Per tile:
 //   A = HIST + E0 X;  y = ONES0 (A * TAPS) [+ B];  HIST' = SHIFT A
-// out tiles -> CB 16, new history tiles -> CB 17.  RT: 0 NT, 1 use_b
+// out tiles -> CB 16, new history tiles -> CB 17.  RT: 0 NT, 1 use_b, 2 tokens T (> 1: a verify step)
 #include <stdint.h>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -35,8 +35,56 @@ FORCE_INLINE void done() {
 }
 
 void kernel_main() {
-    const uint32_t NT = get_arg_val<uint32_t>(0), use_b = get_arg_val<uint32_t>(1);
+    const uint32_t NT = get_arg_val<uint32_t>(0), use_b = get_arg_val<uint32_t>(1), T = get_arg_val<uint32_t>(2);
     compute_kernel_hw_startup(c_C, c_X, c_A);
+    if (T > 1) {  // a verify step: A of token t, tile j in CB 1 (j * T + t), B row 0 of token t in CB 3; the same
+        // y = B + ONES0 (A * TAPS) and HIST' = SHIFT A as one token (out tile -> CB 16, history tile -> CB 17)
+        cb_wait_front(c_C, 3);
+        cb_wait_front(c_H, NT * T);
+        cb_wait_front(c_T, NT);
+        if (use_b) cb_wait_front(c_B, NT * T);
+        for (uint32_t j = 0; j < NT; ++j) {
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t ai = j * T + t;
+                tile_regs_acquire();
+                reconfig_data_format(c_H, c_T);
+                mul_init(c_H, c_T, false);
+                mul_tiles(c_H, c_T, ai, j, 0);
+                done();
+                pack_to(0, c_AT);
+                tile_regs_release();
+                cb_wait_front(c_AT, 1);
+                tile_regs_acquire();
+                if (use_b) {
+                    copy_to_dst(c_B, ai, 0);
+                } else {
+                    fill_tile_init();
+                    fill_tile(0, 0.0f);
+                }
+                reconfig_data_format(c_C, c_AT);
+                matmul_init(c_C, c_AT, 0);
+                matmul_tiles(c_C, c_AT, 1, 0, 0);
+                done();
+                pack_to(0, c_O);
+                tile_regs_release();
+                cb_pop_front(c_AT, 1);
+                tile_regs_acquire();
+                fill_tile_init();
+                fill_tile(0, 0.0f);
+                reconfig_data_format(c_C, c_H);
+                matmul_init(c_C, c_H, 0);
+                matmul_tiles(c_C, c_H, 2, ai, 0);
+                done();
+                pack_to(0, c_HN);
+                tile_regs_release();
+            }
+        }
+        cb_pop_front(c_C, 3);
+        cb_pop_front(c_H, NT * T);
+        cb_pop_front(c_T, NT);
+        if (use_b) cb_pop_front(c_B, NT * T);
+        return;
+    }
     cb_wait_front(c_C, 3);
     cb_wait_front(c_X, NT);
     cb_wait_front(c_H, NT);

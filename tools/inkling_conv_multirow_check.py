@@ -29,7 +29,11 @@ def main():
         out = tt(torch.zeros(1, 1, 32, H))
         hist0 = torch.zeros(1, 1, 32, H)
         hist0[0, 0, 1:4] = torch.randn(3, H)
+        DR = ttnn.DRAM_MEMORY_CONFIG
+        hs = tt(torch.zeros(1, 1, 32 * 9, H), DR)  # verify: history slots (0: read, 1 + t: token t's new history)
+        acc = ttnn.from_torch(torch.tensor([0, 1, 0, 0, 0, 0, 0, 0], dtype=torch.int32), dtype=ttnn.int32, device=dev)
         put = lambda: ttnn.copy(tt(hist0, st["ha"].memory_config()), st["ha"])
+        puts = lambda: ttnn.copy(tt(torch.cat([hist0, torch.zeros(1, 1, 32 * 8, H)], 2), DR), hs)
         for T in (2, 3, 4):
             xs, bs = torch.randn(T, H), torch.randn(T, H)
             put()
@@ -39,20 +43,22 @@ def main():
                 x1[0, 0, 0], b1[0, 0, 0] = xs[t], bs[t]
                 want.append(g(eng.cvk(tt(x1), st["ha"], d["ta"], tt(b1), out))[0, 0, 0])
             hw = g(st["ha"])
-            put()
+            puts()
             xm, bm = torch.randn(1, 1, 32, H), torch.randn(1, 1, 32, H)  # rows >= T: stale values
             xm[0, 0, :T], bm[0, 0, :T] = xs, bs
             xm, bm = tt(xm), tt(bm)
-            got = g(eng.cvk(xm, st["ha"], d["ta"], bm, out, ntok=T))[0, 0, :T]
+            got = g(eng.cvk(xm, hs, d["ta"], bm, out, ntok=T, acc=acc))[0, 0, :T]
             ok = all(torch.equal(got[t], want[t]) for t in range(T))
-            print(f"T={T}: outputs {'equal' if ok else 'DIFFER'}, history "
-                  f"{'equal' if torch.equal(g(st['ha']), hw) else 'DIFFERS'}", flush=True)
+            hl = g(hs)[0, 0, 32 * T:32 * T + 4]  # slot 1 + (T - 1): the history after the last token
+            print(f"T={T}: outputs {'equal' if ok else 'DIFFER'}, last token's history "
+                  f"{'equal' if torch.equal(hl, hw[0, 0, :4]) else 'DIFFERS'}", flush=True)
             for n_ in (1, T):
-                eng.cvk(xm, st["ha"], d["ta"], bm, out, ntok=n_)
+                h_, a_ = (st["ha"], None) if n_ == 1 else (hs, acc)
+                eng.cvk(xm, h_, d["ta"], bm, out, ntok=n_, acc=a_)
                 ttnn.synchronize_device(dev)
                 tid = ttnn.begin_trace_capture(dev, cq_id=0)
                 for _ in range(20):
-                    eng.cvk(xm, st["ha"], d["ta"], bm, out, ntok=n_)
+                    eng.cvk(xm, h_, d["ta"], bm, out, ntok=n_, acc=a_)
                 ttnn.end_trace_capture(dev, tid, cq_id=0)
                 ttnn.execute_trace(dev, tid, cq_id=0, blocking=True)
                 t0 = time.perf_counter()

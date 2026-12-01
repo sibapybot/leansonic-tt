@@ -15,20 +15,23 @@ void kernel_main() {
     const uint32_t tok = get_arg_val<uint32_t>(4), ntok = get_arg_val<uint32_t>(5);
     Noc noc;
     CircularBuffer co(16), chn(17);
-    if (ntok > 1) {  // row 0 of the result -> row tok of OUT; the new history to the slot the reader gives
+    if (ntok > 1) {  // per tile j, token t: row 0 of the result -> row t of OUT (L1); the token's new history ->
+        // slot (first + t) (the reader gives first + 1 in semaphore 1)
         volatile tt_l1_ptr uint32_t* ws = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
         noc_semaphore_wait_min(ws, 1);
-        const uint32_t wpo = (*ws - 1) * get_arg_val<uint32_t>(6);  // slot * column tiles of a slot
+        const uint32_t w0 = *ws - 1, CTA = get_arg_val<uint32_t>(6);
         for (uint32_t j = 0; j < NT; ++j) {
-            co.wait_front(1);
-            for (uint32_t f = 0; f < 2; ++f)
-                noc.async_write(co, sO, 32, {.offset_bytes = f * 512},
-                                {.page_id = j0 + j, .offset_bytes = (((tok >> 4) * 2 + f) * 256 + (tok & 15) * 16) * 2});
-            chn.wait_front(1);
-            noc.async_write(chn, sH, 2048, {.offset_bytes = 0}, {.page_id = wpo + j0 + j});
-            noc.async_write_barrier();
-            co.pop_front(1);
-            chn.pop_front(1);
+            for (uint32_t t = 0; t < ntok; ++t) {
+                co.wait_front(1);
+                for (uint32_t f = 0; f < 2; ++f)
+                    noc.async_write(co, sO, 32, {.offset_bytes = f * 512},
+                                    {.page_id = j0 + j, .offset_bytes = (((t >> 4) * 2 + f) * 256 + (t & 15) * 16) * 2});
+                chn.wait_front(1);
+                noc.async_write(chn, sH, 2048, {.offset_bytes = 0}, {.page_id = (w0 + t) * CTA + j0 + j});
+                noc.async_write_barrier();
+                co.pop_front(1);
+                chn.pop_front(1);
+            }
         }
         return;
     }
