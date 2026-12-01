@@ -3,7 +3,9 @@
 // optional), and the 0/1 matrices E0 (row 0 -> row 0), ONES0 (row 0 = sum of rows 0..3), SHIFT (row r -> r + 1).
 // CB 0 X, 1 HIST, 2 TAPS, 3 B, 4 consts (E0, ONES0, SHIFT), 7 scratch.  CT: accessors X (L1), HIST (DRAM),
 // TAPS (DRAM), B (L1), C (DRAM), WCOL (L1).  RT: 0 x, 1 hist, 2 taps, 3 b, 4 consts, 5 j0, 6 NT, 7 use_b,
-// 8 moe (K experts, 0 = off), 9 wcol, 10 column tiles of DN (C / 32)
+// 8 moe (K experts, 0 = off), 9 wcol, 10 column tiles of DN (C / 32), 11 token t, 12 tokens T (> 1: a verify
+// step, one copy of the cores per token: see below; not with moe), 13 / 14 NoC x, y of the last token's core
+// of these column tiles (its writer writes the history once every other token's reader has read it)
 // MoE mode (the post-MLP conv): X = DN [1, K, 32, C] (row 0 of each expert slot): tile j of X is built dense,
 // row k = row 0 of DN tile (k, j0 + j), and E0 is replaced by W (row 0, col k = routing weight k, from row 0 of
 // WCOL tile k), so that "E0 X" = sum_k w_k DN_k: the combine of the experts costs no extra program.
@@ -53,6 +55,58 @@ void kernel_main() {
         for (uint32_t k = 0; k < moe; ++k) w0[k] = sw[k * 16];  // row 0, col k (face 0)
     } else {
         for (uint32_t i = 0; i < 3; ++i) noc.async_read(sC, cc, TB, {.page_id = i}, {.offset_bytes = i * TB});
+    }
+    const uint32_t tok = get_arg_val<uint32_t>(11), ntok = get_arg_val<uint32_t>(12);
+    if (ntok > 1) {  // token tok of a verify step: X row 0 = x row tok, HIST rows 1..3 = its lags, B row 0 = b row tok
+        auto face_off = [](uint32_t row, uint32_t f) { return (((row >> 4) * 2 + f) * 256 + (row & 15) * 16) * 2; };
+        ch.reserve_back(NT);
+        ct.reserve_back(NT);
+        cs.reserve_back(NT);
+        if (use_b) cb.reserve_back(NT);
+        const uint32_t xb = cx.get_write_ptr(), hb = ch.get_write_ptr(), bb = cb.get_write_ptr();
+        const uint32_t sb = cs.get_write_ptr();
+        // only row 0 of X / B and rows 0..3 of HIST matter (y = row 0 of ONES0 (A * TAPS), A = HIST + E0 X; rows >= 4
+        // of the new history are never read): HIST row 0 must be 0, the rest is overwritten below
+        for (uint32_t j = 0; j < NT; ++j)
+            for (uint32_t f = 0; f < 2; ++f)
+                for (uint32_t i = 0; i < 8; ++i)
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hb + j * TB + face_off(0, f))[i] = 0;
+        (void)xb;
+        (void)bb;
+        for (uint32_t j = 0; j < NT; ++j) {
+            noc.async_read(sH, cs, TB, {.page_id = j0 + j}, {.offset_bytes = j * TB});  // the old history (DRAM)
+            noc.async_read(sT, ct, TB, {.page_id = j0 + j}, {.offset_bytes = j * TB});
+            for (uint32_t f = 0; f < 2; ++f) {
+                noc.async_read(sX, cx, 32, {.page_id = j0 + j, .offset_bytes = face_off(tok, f)},
+                               {.offset_bytes = j * TB + face_off(0, f)});
+                if (use_b)
+                    noc.async_read(sB, cb, 32, {.page_id = j0 + j, .offset_bytes = face_off(tok, f)},
+                                   {.offset_bytes = j * TB + face_off(0, f)});
+                for (uint32_t l = 1; l <= 3 && l <= tok; ++l)  // lags inside the block
+                    noc.async_read(sX, ch, 32, {.page_id = j0 + j, .offset_bytes = face_off(tok - l, f)},
+                                   {.offset_bytes = j * TB + face_off(l, f)});
+            }
+        }
+        noc.async_read_barrier();
+        if (tok + 1 < ntok) {  // the old history is read: the last token's writer may overwrite it
+            noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(13), get_arg_val<uint32_t>(14), get_semaphore(0)), 1);
+            noc_async_atomic_barrier();
+        }
+        for (uint32_t j = 0; j < NT; ++j)
+            for (uint32_t l = tok + 1; l <= 3; ++l)  // lags before the block: old history row l - tok
+                for (uint32_t f = 0; f < 2; ++f) {
+                    volatile tt_l1_ptr uint32_t* d =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hb + j * TB + face_off(l, f));
+                    volatile tt_l1_ptr uint32_t* s =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sb + j * TB + face_off(l - tok, f));
+                    for (uint32_t i = 0; i < 8; ++i) d[i] = s[i];
+                }
+        cc.push_back(3);
+        cx.push_back(NT);
+        ch.push_back(NT);
+        ct.push_back(NT);
+        if (use_b) cb.push_back(NT);
+        return;
     }
     ch.reserve_back(NT);
     ct.reserve_back(NT);

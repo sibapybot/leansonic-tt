@@ -21,13 +21,14 @@ class InkConv:
         assert self.CT % ncores == 0
         self.NT = self.CT // ncores
         grid = dev.compute_with_storage_grid_size()
+        self.grid = grid
         self.coords = [(i % grid.x, grid.y - 2 - i // grid.x) for i in range(ncores)]
         cores = _cores(self.coords)
         bf = ttnn.bfloat16
         NT = self.NT
         self.cbs = [_cbd(cores, 0, NT, bf), _cbd(cores, 1, NT, bf), _cbd(cores, 2, NT, bf), _cbd(cores, 3, NT, bf),
                     _cbd(cores, 4, 3, bf), _cbd(cores, 5, 1, bf), _cbd(cores, 6, 1, bf), _cbd(cores, 16, 2, bf),
-                    _cbd(cores, 17, 2, bf), _cbd(cores, 7, 1, bf)]
+                    _cbd(cores, 17, 2, bf), _cbd(cores, 7, max(1, NT), bf)]  # 7: scratch / old history
         c = ttnn.ComputeConfigDescriptor()
         c.math_fidelity = ttnn.MathFidelity.HiFi4
         c.fp32_dest_acc_en = True
@@ -41,10 +42,16 @@ class InkConv:
         self.consts = ttnn.from_torch(m, dtype=bf, layout=ttnn.TILE_LAYOUT, device=dev,
                                       memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    def __call__(self, x, hist, taps, b, out, wcol=None):
+    def __call__(self, x, hist, taps, b, out, wcol=None, ntok=1):
         """wcol (MoE mode): x = the down projections [1, K, 32, C] (L1), wcol [1, K, 1, 1] bf16 tiles (L1, value at
-        [0, 0]): the conv input is sum_k wcol_k x_k."""
-        cores = _cores(self.coords)
+        [0, 0]): the conv input is sum_k wcol_k x_k.
+        ntok > 1: tokens in rows 0..ntok-1 of x / b / out (a verify step; one copy of the cores per token, the
+        history written as if every token is kept)."""
+        assert ntok == 1 or wcol is None
+        n = len(self.coords)
+        coords = [(i % self.grid.x, self.grid.y - 2 - i // self.grid.x) for i in range(n * ntok)]
+        noc = [self.dev.worker_core_from_logical_core(ttnn.CoreCoord(*xy)) for xy in coords] if ntok > 1 else None
+        cores = _cores(coords)
         K = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores, compile_time_args=ct, runtime_args=rt, config=cfg)
@@ -55,18 +62,24 @@ class InkConv:
         moe = 0 if wcol is None else x.shape[-3]
         w_ct = ttnn.TensorAccessorArgs(out).get_compile_time_args() + ttnn.TensorAccessorArgs(hist).get_compile_time_args()
         r_rt, c_rt, w_rt = [], [], []
-        for i, (cx, cy) in enumerate(self.coords):
-            j0 = i * self.NT
+        for i, (cx, cy) in enumerate(coords):
+            t, ci = i // n, i % n
+            j0 = ci * self.NT
+            last = noc[(ntok - 1) * n + ci] if ntok > 1 else None
             r_rt.append(((cx, cy), [x.buffer_address(), hist.buffer_address(), taps.buffer_address(), bb.buffer_address(),
                                     self.consts.buffer_address(), j0, self.NT, int(b is not None), moe,
-                                    (wcol if wcol is not None else x).buffer_address(), self.CT]))
+                                    (wcol if wcol is not None else x).buffer_address(), self.CT, t, ntok]
+                                   + ([last.x, last.y] if last is not None else [0, 0])))
             c_rt.append(((cx, cy), [self.NT, int(b is not None)]))
-            w_rt.append(((cx, cy), [out.buffer_address(), hist.buffer_address(), j0, self.NT]))
+            w_rt.append(((cx, cy), [out.buffer_address(), hist.buffer_address(), j0, self.NT, t, ntok]))
         prog = ttnn.ProgramDescriptor(kernels=[
             K("ink_conv_reader.cpp", r_ct, r_rt, ttnn.ReaderConfigDescriptor()),
             K("ink_conv_writer.cpp", w_ct, w_rt, ttnn.WriterConfigDescriptor()),
             K("ink_conv_compute.cpp", [], c_rt, self.ccfg),
-        ], cbs=self.cbs)
+        ], cbs=self.cbs if ntok == 1 else [ttnn.CBDescriptor(total_size=c.total_size, core_ranges=cores,
+                                                             format_descriptors=list(c.format_descriptors))
+                                           for c in self.cbs],
+            semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0)] if ntok > 1 else [])
         ins = [x, hist, taps] + ([b] if b is not None else []) + [self.consts] + ([wcol] if wcol is not None else [])
         ttnn.generic_op(ins + [out], prog)
         return out
