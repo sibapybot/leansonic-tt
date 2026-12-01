@@ -115,12 +115,12 @@ def main():
                 nxt_in = dict(commit=[], dpos=dr.pos_host(p), vpos={T_: eng.verify_pos_host(p, T_) for T_ in range(2, K + 2)})
                 commit = False
             while a.policy and len(spec) < a.new:
-                prop, _ = sd.propose(anchor, K)
-                src, k_ = pol.choose(len(prop))
+                prop, n_ = sd.propose(anchor, K)
+                src, k_ = pol.choose(len(prop), n_)
                 T_ = k_ + 1
                 wbase = 1 + 4 * bank
                 ins = nxt_in["commit"] + nxt_in["vpos"][T_] + eng.slots_host(rslot, wbase)
-                if src == "suffix":
+                if src.startswith("suffix"):
                     drafts = prop[:k_]
                     ids_ = torch.full((1, 32), eng.cfg.vocab_unpadded, dtype=torch.int32)
                     ids_[0, :T_] = torch.tensor([anchor] + drafts, dtype=torch.int32)

@@ -12,7 +12,7 @@ decoding, so the policy only changes the speed.
 
 
 class SuffixDrafter:
-    def __init__(self, ns=(8, 5, 3), max_len=3):
+    def __init__(self, ns=(8, 5, 3, 2), max_len=3):
         self.ns, self.max_len = ns, max_len
         self.h = []
         self.idx = {n: {} for n in ns}
@@ -44,8 +44,9 @@ class DraftPolicy:
         self.verify_ms = verify_ms or {2: 34.7, 3: 41.0, 4: 46.2}
         self.draft_ms = draft_ms or {1: 3.65, 2: 4.43, 3: 5.22}
         self.fixed_ms, self.alpha = fixed_ms, alpha
-        self.p = {"dspark": [0.59, 0.56, 0.45], "suffix": [0.5, 0.6, 0.65]}  # conditional acceptance per depth
-        self.stats = {"dspark": 0, "suffix": 0}
+        # conditional acceptance per depth; suffix matches in two tiers (n >= 4: long, else short)
+        self.p = {"dspark": [0.59, 0.56, 0.45], "suffix": [0.5, 0.6, 0.65], "suffix_s": [0.3, 0.5, 0.6]}
+        self.stats = {"dspark": 0, "suffix": 0, "suffix_s": 0}
 
     def expected(self, src, k):
         e, run = 1.0, 1.0
@@ -54,18 +55,20 @@ class DraftPolicy:
             e += run
         return e
 
-    def choose(self, suffix_len):
-        """-> (source, k): the best tokens per ms."""
+    def choose(self, suffix_len, n=8):
+        """-> (source, k): the best tokens per ms (n: the suffix match length; short matches have their own
+        acceptance)."""
         best = None
         for k in range(1, self.K + 1):
             c = (k, "dspark", self.expected("dspark", k) / (self.draft_ms[k] + self.verify_ms[k + 1] + self.fixed_ms))
             if best is None or c[2] > best[2]:
                 best = c
         if suffix_len:
-            k = suffix_len
-            c = (k, "suffix", self.expected("suffix", k) / (self.verify_ms[k + 1] + self.fixed_ms))
-            if c[2] > best[2]:
-                best = c
+            src = "suffix" if n >= 4 else "suffix_s"
+            for k in range(1, suffix_len + 1):
+                c = (k, src, self.expected(src, k) / (self.verify_ms[k + 1] + self.fixed_ms))
+                if c[2] > best[2]:
+                    best = c
         return best[1], best[0]
 
     def update(self, src, k, kept):
