@@ -74,7 +74,8 @@ class InkPrep:
     def _out(self, T):
         if T not in self.outs:
             z, HD, DR = self.zt, self.HD, self.DR
-            self.outs[T] = (z(T * 32, HD), z(T * 32, DR), z(T * 32, HD), z(T * 32, HD))
+            n = 4 if T == 3 else T  # the attention takes 1, 2 or 4 tokens: 3 tokens get a 4th (unused) tile row
+            self.outs[T] = (z(n * 32, HD), z(n * 32, DR), z(n * 32, HD), z(n * 32, HD))
         return self.outs[T]
 
     def __call__(self, q_src, q_off, r_off, k_src, k_off, v_src, v_off, hist_k, hk_off, hist_v, hv_off, taps,
@@ -107,18 +108,20 @@ class InkPrep:
             role, h0, hn = self.split[ci]
             src, soff, nrow, hw, nt, hist, hoff, toff, dyn, scl, mode, thr, out = roles[role]
             use_tau = int(tau is not None and hist is None)  # q and r of full layers
+            tau_t = tau[t] if isinstance(tau, (list, tuple)) else tau  # a verify step: each token's own tau
             last = noc[(ntok - 1) * n + ci]
             r_rt.append(((x, y), [src.buffer_address(), soff, nrow, hw, nt, int(hist is not None), orr(hist), hoff,
                                   taps.buffer_address(), toff, int(dyn is not None),
                                   (dyn[0] if dyn is not None else src).buffer_address(),
-                                  dyn[1] if dyn is not None else 0, int(scl is not None), orr(scl), use_tau, orr(tau),
+                                  dyn[1] if dyn is not None else 0, int(scl is not None), orr(scl), use_tau, orr(tau_t),
                                   self.sc.buffer_address(), h0, hn, rows[(0, 0, 1, 2)[role]] + t * rstep,
                                   t, int(t == ntok - 1), rstep, ntok, last.x, last.y]))
             c_rt.append(((x, y), [nt, int(hist is not None), int(dyn is not None), int(scl is not None), use_tau,
                                   mode, fbits(thr), fbits(thr * thr), fbits(1.0 / hw), fbits(self.eps),
                                   fbits(1.0 / 3.0)]))
             w_rt.append(((x, y), [out.buffer_address(), nt, h0, hn, int(hn == nrow), t * nt]))
-        dram = [t for t in (hist_k, hist_v, taps, qscale, rscale, tau, self.sc) if t is not None]
+        taus = list(tau) if isinstance(tau, (list, tuple)) else [tau]
+        dram = [t for t in [hist_k, hist_v, taps, qscale, rscale] + taus + [self.sc] if t is not None]
         l1 = [q_src, k_src, v_src] + [d[0] for d in (k_dyn, v_dyn) if d is not None]
         r_ct = ttnn.TensorAccessorArgs(q_src).get_compile_time_args() + \
             ttnn.TensorAccessorArgs(taps).get_compile_time_args()

@@ -63,6 +63,7 @@ class InkAres:
             self.noc2 += [w.x, w.y]
         self.grid, self.maxnb, self.MT = grid, maxnb, 4  # MT: tokens of a verify step (one core copy each)
         self.part_m = None  # partials of a verify step (DRAM: L1 is at the edge), made on first use
+        self.AIm = None  # L1 outputs of a verify step (alloc_multi): rows are written, not whole tiles
         z = lambda mem=L1: ttnn.from_torch(torch.zeros(1, 1, 32, H), dtype=bf, layout=ttnn.TILE_LAYOUT, device=dev,
                                            memory_config=mem)
         self.AI = [z()] + [z(ttnn.DRAM_MEMORY_CONFIG) for _ in range(2)]  # 1, 2: full layers only (whole tiles)
@@ -74,6 +75,12 @@ class InkAres:
             sh[0, 0, 32 * r + r, 0] = 1.0
         self.sh = ttnn.from_torch(sh, dtype=bf, layout=ttnn.TILE_LAYOUT, device=dev,
                                   memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def alloc_multi(self):
+        """Buffers of verify steps (before any trace capture): 4 L1 outputs (rows), the partials, the shift tiles."""
+        if self.AIm is None:
+            self.AIm = [self.zbuf() for _ in range(4)]
+            self._multi_consts()
 
     def set_sharded(self, mem):
         """Buffers for XN written directly in a linear's width-sharded input layout (no conversion op)."""
@@ -174,7 +181,7 @@ class InkAres:
         assert nb < 5 and (tout is None or nq == 1) and (not sharded or (lns and nq == 1))
         assert nq <= (4 if outs is not None else 3)
         if outs is None:
-            outs = self.XS if sharded else self.AI
+            outs = self.XS if sharded else self.AI if ntok == 1 else self.AIm
         if ntok > 1:
             self._prog(3, x, NB, nb, QT, nq, lns, tout, outs, ntok)
         elif self.fused:

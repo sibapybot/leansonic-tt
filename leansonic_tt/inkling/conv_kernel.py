@@ -28,7 +28,7 @@ class InkConv:
         NT = self.NT
         self.cbs = [_cbd(cores, 0, NT, bf), _cbd(cores, 1, NT, bf), _cbd(cores, 2, NT, bf), _cbd(cores, 3, NT, bf),
                     _cbd(cores, 4, 3, bf), _cbd(cores, 5, 1, bf), _cbd(cores, 6, 1, bf), _cbd(cores, 16, 2, bf),
-                    _cbd(cores, 17, 2, bf), _cbd(cores, 7, max(1, NT), bf)]  # 7: scratch / old history
+                    _cbd(cores, 17, 2, bf), _cbd(cores, 7, 3 * NT, bf)]  # 7: scratch (verify: old history, X, B)
         c = ttnn.ComputeConfigDescriptor()
         c.math_fidelity = ttnn.MathFidelity.HiFi4
         c.fp32_dest_acc_en = True

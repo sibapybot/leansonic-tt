@@ -119,6 +119,8 @@ class Engine(PrefillMixin):
         # (set_feature_apps before capture)
         self.feat_apps = None
         self.FEATS = None
+        self.ntok = 1  # tokens of the step being built (> 1: a speculative verify step, init_verify)
+        self.vtraces = {}
 
     # ------------------------------------------------------------------------------------------------ helpers
     def tt(self, x, dt=ttnn.bfloat16, mem=DRAM, layout=ttnn.TILE_LAYOUT):
@@ -599,6 +601,9 @@ class Engine(PrefillMixin):
         """(1 - tanh(F z)) h + tanh(G z) msg, z = D [norm(h), norm(msg)]; nh = norm(h) if already computed.
         rows=False (decode): z from row 0 only (multiply + row sums); rows=True (prefill): z per row (matmul)."""
         if not rows:  # decode: kernels/ink_gz_*, ink_go_* (z, the norms, f / g and the mix in two programs)
+            if self.ntok > 1:  # rows t (whole tiles of the gate's own output)
+                return self.gate.multi(h, [msg], [d[f"g_{wh}_d"]], [d[f"g_{wh}_fg"]], [self.gate.out[wh]], [0],
+                                       ntok=self.ntok)[0]
             return self.gate(h, msg, d[f"g_{wh}_d"], d[f"g_{wh}_fg"], wh)
         nh = self.rmsu(h) if nh is None else nh
         mc = DRAM if h.memory_config().buffer_type == ttnn.BufferType.DRAM else L1  # 128-row prefill: DRAM
@@ -645,19 +650,21 @@ class Engine(PrefillMixin):
             hist = dict(hist_k=st["hk"], hk_off=0, hist_v=st["hv"], hv_off=0, k_dyn=(ks, ko + C // 32),
                         v_dyn=(vs, vo + C // 32))
         # one program: q * scale -> clip (* tau), r likewise, k / v convolutions (history shifted) -> clip / rms
+        T = self.ntok
         q, r, k, v = self.prep(yq, 0, o0 // 32, ks, ko, vs, vo, taps=d["ptaps"], qscale=d["qscale"],
-                               rscale=d["rscale"], tau=None if sliding else self.TAU, rows=rows, **hist)
-        # one kernel writes this token's K and V rows (kernels/kv_write.cpp; the cache as a single block)
+                               rscale=d["rscale"], tau=None if sliding else (self.TAU if T == 1 else self.TAUT[:T]),
+                               rows=rows, ntok=T, rstep=3 if rows == (0, 1, 2) else 1, **hist)
+        # one kernel writes this step's K and V rows (kernels/kv_write.cpp; the cache as a single block)
         if sliding:
-            self.kvw1_ring(k, v, st["kc"], st["vc"], self.D_RING, self.D_PT0)
+            (self.kvw1_ring if T == 1 else self.kvw_m[T][0])(k, v, st["kc"], st["vc"], self.D_RING, self.D_PT0)
         else:
-            self.kvw1_full(k, v, st["kc"], st["vc"], self.D_POSF, self.D_PT0)
+            (self.kvw1_full if T == 1 else self.kvw_m[T][1])(k, v, st["kc"], st["vc"], self.D_POSF, self.D_PT0)
         rel = self.mm(r, d["proj"])  # [1,1,NH,R or W]: the relative bias by distance (units of 1 / scale)
         att = self.att_ring if sliding else self.att_full
         if sinkp:  # sink logits from their tile of the linear output
             assert (o0 + NH * DR) % 32 == 0
             o = att(q, st["kc"], st["vc"], rel, yq, self.D_POSF, self.D_NPR if sliding else self.D_NPF,
-                    sink_page=(o0 + NH * DR) // 32)
+                    sink_page=(o0 + NH * DR) // 32, nt=4 if T == 3 else T, sink_step=3 if rows == (0, 1, 2) else 1)
         else:
             o = att(q, st["kc"], st["vc"], rel, sink, self.D_POSF, self.D_NPR if sliding else self.D_NPF)  # row 0
         if self.dbg is not None:
@@ -667,7 +674,10 @@ class Engine(PrefillMixin):
         if self.dbg is None and self.ogate is not None:  # o * sigmoid(gate) -> Lo's sharded input
             o = self.ogate(o, yq, NH * HD // 32, self.lo_in)
         else:
-            o = ttnn.multiply(o, ttnn.slice(yq, (0, 0, 0, NH * HD), (1, 1, 1, 2 * NH * HD), memory_config=L1),
+            gt = ttnn.slice(yq, (0, 0, 0, NH * HD), (1, 1, 1 if T == 1 else 32, 2 * NH * HD), memory_config=L1)
+            if T > 1 and rows == (0, 1, 2):  # q / k / v packed in rows 3t + r: token t's gate is row 3t
+                gt = self.mm(self.ROW3, gt)
+            o = ttnn.multiply(o, gt,
                               input_tensor_b_activations=[UWP(U.SIGMOID)], memory_config=L1)
         return d["Lo"](o, out_mem=om)
 
@@ -676,6 +686,9 @@ class Engine(PrefillMixin):
         the post-MLP conv kernel, which does the weighted sum."""
         c = self.cfg
         if self.router is not None:  # kernels/ink_router_*: logits + routing in one program
+            if self.ntok > 1:
+                ids, wcol = self.router(x, d["Wg"], d["gbias32"], ntok=self.ntok)
+                return d["moek"](x, ids, wcol, d["Mgu"], d["Mdn"], ntok=self.ntok)
             ids, wcol = self.router(x, d["Wg"], d["gbias"])
         else:
             logits = self.rowdot(d["WgT"], x)  # [1,1,1,E] float32
@@ -714,9 +727,10 @@ class Engine(PrefillMixin):
         rows = (0, 0, 0)  # source rows of the q / k / v linear inputs
         if fused and i > 0:
             # one kernel pair: stack, attention residual(s), and the input norms when there are no messages
-            tb = self.artout.get(a)
+            T = self.ntok
+            tb = self.artout.get(a) if T == 1 else self.artout_m[T].get(a)
             ais, xns, N = self.ares(h, NB, nb, d["arQ"], d["nqa"], None if msgs is not None else d["arLN"], tb,
-                                    sharded=msgs is None and d["nqa"] == 1)
+                                    sharded=msgs is None and d["nqa"] == 1, ntok=T)
             if msgs is None:
                 q_in, k_in, v_in = (xns * 3)[:3] if d["sliding"] else xns
             elif d["sliding"]:  # the three gate outputs in rows 0 / 1 / 2 of one tile: one rms norm, one linear
@@ -724,7 +738,7 @@ class Engine(PrefillMixin):
                 kds = ("attn", "k", "v")
                 if hasattr(self.gate, "multi") and env("INKLING_GATE3", "1") == "1":  # the three in one program
                     self.gate.multi(ai, msgs[:3], [d[f"g_{kd}_d"] for kd in kds], [d[f"g_{kd}_fg"] for kd in kds],
-                                    [self.qkv3] * 3, [0, 1, 2])
+                                    [self.qkv3] * 3, [0, 1, 2], ntok=self.ntok, rstep=3)
                 else:
                     for r, kd in enumerate(kds):
                         self.gate(ai, msgs[r], d[f"g_{kd}_d"], d[f"g_{kd}_fg"], kd, out=self.qkv3, orow=r)
@@ -736,7 +750,12 @@ class Engine(PrefillMixin):
                                     for r, (kd, ln) in enumerate((("attn", "lnq"), ("k", "lnk"), ("v", "lnv"))))
         else:
             nh = self.rmsu(h)
-            N = self.stack(NB, nb, nh)  # blocks + [h]
+            if self.ntok > 1:  # (layer 0 of a verify step) token t's row t -> row 0 of its own tile
+                assert NB is None and nb == 0 and self.dbg is None
+                N = ttnn.concat([self.mm(self.ROWT[t], nh, memory_config=DRAM) for t in range(self.ntok)], dim=-2,
+                                memory_config=DRAM)
+            else:
+                N = self.stack(NB, nb, nh)  # blocks + [h]
             if d["sliding"]:
                 ai = self.attn_res1(d["qa_row"], N, nb + 1) if i > 0 else h
                 if msgs is None:
@@ -768,7 +787,7 @@ class Engine(PrefillMixin):
             rb, ob = self.cvbuf[(2 * a) % 3], self.cvbuf[(2 * a + 1) % 3]
             if a == c.loop_start - 1:
                 ob = self.cvpre
-            res = self.cvk(o, st["ha"], d["ta"], None if c.boundary(i) else h, rb)
+            res = self.cvk(o, st["ha"], d["ta"], None if c.boundary(i) else h, rb, ntok=self.ntok)
             if c.boundary(i):
                 NB, nb = N, nb + 1
         else:
@@ -780,7 +799,7 @@ class Engine(PrefillMixin):
             else:
                 res = ttnn.add(h, o, memory_config=L1)
         if fused:
-            ais, xns, _ = self.ares(res, NB, nb, d["arQm"], 1, None if msgs is not None else d["arLNm"])
+            ais, xns, _ = self.ares(res, NB, nb, d["arQm"], 1, None if msgs is not None else d["arLNm"], ntok=self.ntok)
             if msgs is None:
                 x_m = xns[0]
             else:
@@ -795,7 +814,7 @@ class Engine(PrefillMixin):
             dn, wcol = self.moe(d, x_m, combine=False)
             out = self.cvk(dn, st["hm"], d["tm"], res, ob, wcol)  # expert combine + conv + residual
         elif fused:
-            out = self.cvk(self.moe(d, x_m), st["hm"], d["tm"], res, ob)
+            out = self.cvk(self.moe(d, x_m), st["hm"], d["tm"], res, ob, ntok=self.ntok)
         else:
             m = self.moe(d, x_m)
             m = self.conv(m, st["hm"], d["tm"])
@@ -809,6 +828,73 @@ class Engine(PrefillMixin):
     def step_consts(self):
         """Per-step tensors derived on the device (none since the decode attention kernel builds its masks)."""
         return {}
+
+    def init_verify(self, widths=(2, 3, 4)):
+        """Buffers and kernels of speculative verify steps of these token counts (before capture)."""
+        c = self.cfg
+        H = c.hidden
+        self.verify_widths = tuple(widths)
+        self.ares.alloc_multi()
+        self.msgbuf_m = [self.ares.zbuf() for _ in range(4)]  # L1: rows are written
+        self.ROWT = []  # row t -> row 0
+        for t in range(4):
+            m = torch.zeros(1, 1, 32, 32)
+            m[0, 0, 0, t] = 1.0
+            self.ROWT.append(self.tt(m))
+        m = torch.zeros(1, 1, 32, 32)
+        for t in range(10):
+            m[0, 0, t, 3 * t] = 1.0
+        self.ROW3 = self.tt(m)  # row 3t -> row t
+        self.TAUT = [self.tt(torch.ones(1, 1, 1, 1)) for _ in range(4)]
+        for d in self.layers:
+            if "gbias" in d:
+                b = ttnn.to_torch(d["gbias"]).float().reshape(-1, d["gbias"].shape[-1])[:1]
+                d["gbias32"] = self.tt(b.expand(32, -1).contiguous().view(1, 1, 32, -1), ttnn.float32)
+        NKV, HD = c.n_kv, c.head_dim
+        self.kvw_m = {T: (KVWriteKernel(self.dev, T, NKV, HD, self.RA, 1, ttnn.bfloat8_b),
+                          KVWriteKernel(self.dev, T, NKV, HD, self.SA, 1, ttnn.bfloat8_b)) for T in widths}
+        self.artout_m = {T: {a: self.tt(torch.zeros(1, 1, T * 32, H)) for a in self.artout} for T in widths}
+
+    def write_verify_inputs(self, tokens, pos):
+        """Tokens at positions pos.. (a verify step of len(tokens) rows)."""
+        c, T = self.cfg, len(tokens)
+        ids = getattr(self, "_tok_host", None)
+        if ids is None:
+            ids = self._tok_host = torch.full((1, 32), c.vocab_unpadded, dtype=torch.int32)
+        ids[0, :] = c.vocab_unpadded
+        ids[0, :T] = torch.tensor(tokens, dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(ids, dtype=ttnn.uint32), self.TOK)
+        last = pos + T - 1
+        pad = lambda v: (v + [v[-1]] * 8)[:8]
+        for t, v in ((self.D_RING, pad([(pos + j) % self.R for j in range(T)])),
+                     (self.D_POSF, pad([pos + j for j in range(T)])),
+                     (self.D_NPR, [self.att_ring.chunks(last) * self.att_ring.C - 1] * 8),
+                     (self.D_NPF, [self.att_full.chunks(last) * self.att_full.C - 1] * 8)):
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor(v, dtype=torch.int32), dtype=ttnn.int32), t)
+        for j in range(T):
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((1, 1, 1, 1), c.tau(pos + j)),
+                                                            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.TAUT[j])
+        self.pos_on_dev = None  # the decode position inputs were overwritten
+
+    def vforward(self, T):
+        """A verify step of T tokens (inputs by write_verify_inputs): per-row top-k [1, chunks, T, TOPK]."""
+        self.ntok = T
+        try:
+            return self.forward(True)
+        finally:
+            self.ntok = 1
+
+    def verify(self, tokens, traced=True):
+        """Process tokens at positions self.pos.. in one step (as if all are kept: the caller sets self.pos and
+        rolls back). Returns [(top-64 soft-capped logits, ids)] per token."""
+        T = len(tokens)
+        self.write_verify_inputs(tokens, self.pos)
+        if traced and T in self.vtraces:
+            tid, out = self.vtraces[T]
+            ttnn.execute_trace(self.dev, tid, cq_id=0, blocking=False)
+        else:
+            out = self.vforward(T)
+        return self.read_topk(out, T)
 
     def set_feature_apps(self, apps):
         """Layer applications whose input h (+ the final norm output) the decode step writes to FEATS
@@ -824,6 +910,8 @@ class Engine(PrefillMixin):
         layer = self.layer
 
         def lay(a, h, *args):
+            if getattr(self, "hdbg", None) is not None:  # untraced checks: every application's input h
+                self.hdbg.append(ttnn.to_torch(h).float()[0, 0, :4])
             if feats is not None and a in self.feat_apps:
                 fh = self.FH[len(feats)]
                 ttnn.copy(h if h.memory_config() == fh.memory_config() else ttnn.to_memory_config(h, L1), fh)
@@ -853,15 +941,22 @@ class Engine(PrefillMixin):
         for _ in range(1, c.passes):
             # messages from the previous pass: its block state appended at loop_start + block and its output
             if self.dbg is None:  # attention-residual kernel, 4 queries: [block state, norm(h)] -> 4 messages
-                NB0 = self.mm(self.MOV20, NB)
+                if self.ntok > 1:  # every token's block matrix: row 2 -> row 0
+                    NB0 = ttnn.concat([self.mm(self.MOV20, ttnn.slice(NB, (0, 0, 32 * t, 0), (1, 1, 32 * t + 32,
+                                                                                         NB.shape[-1])),
+                                               memory_config=DRAM) for t in range(self.ntok)], dim=-2,
+                                      memory_config=DRAM)
+                else:
+                    NB0 = self.mm(self.MOV20, NB)
                 ttnn.copy(h, self.hmsg)
             else:
                 NM = ttnn.add(self.mm(self.MOV20, NB), self.mm(self.SH[1], self.rmsu(h)), memory_config=L1)
             h, NB, nb = pre
             for j in range(c.n_loop):
                 if self.dbg is None:
-                    self.ares(self.hmsg, NB0, 1, self.layers[c.loop_start + j]["arQmsg"], 4, outs=self.msgbuf)
-                    msgs = self.msgbuf
+                    mb = self.msgbuf if self.ntok == 1 else self.msgbuf_m
+                    self.ares(self.hmsg, NB0, 1, self.layers[c.loop_start + j]["arQmsg"], 4, outs=mb, ntok=self.ntok)
+                    msgs = mb
                 else:
                     M = self.attn_res(self.layers[c.loop_start + j]["Qmsg"], NM, 2)
                     msgs = [self.mm(self.SEL[r], M) for r in range(4)]
@@ -873,7 +968,7 @@ class Engine(PrefillMixin):
         if not logits:
             return None
         if self.dbg is None:
-            f = self.ares(h, NB, nb, self.arQf, 1, self.arLNf, sharded=True)[1][0]
+            f = self.ares(h, NB, nb, self.arQf, 1, self.arLNf, sharded=True, ntok=self.ntok)[1][0]
             if feats is not None:
                 ttnn.copy(ttnn.concat(feats + [ttnn.to_memory_config(f, L1)], dim=-1, memory_config=L1), self.FEATS)
         else:
@@ -889,9 +984,9 @@ class Engine(PrefillMixin):
             f = ttnn.to_memory_config(f, xm)
         for lin in self.lm_chunks:
             o = lin(f, out_mem=None)  # bf16 (a float32 top-k over the vocabulary costs 7 ms)
-            outs.append(ttnn.slice(o, (0, 0, 0, 0), (1, 1, 1, self.cw), memory_config=L1))
+            outs.append(ttnn.slice(o, (0, 0, 0, 0), (1, 1, self.ntok, self.cw), memory_config=L1))
             ttnn.deallocate(o)
-        st = ttnn.concat(outs, dim=1, memory_config=L1)  # [1, chunks, 1, cw]
+        st = ttnn.concat(outs, dim=1, memory_config=L1)  # [1, chunks, ntok, cw]
         vals, idx = ttnn.topk(st, TOPK, dim=-1, largest=True, sorted=True, memory_config=L1)
         return vals, idx
 
@@ -937,31 +1032,39 @@ class Engine(PrefillMixin):
         first compiled) must not be allocated while a trace exists, or they can land in that trace's scratch
         memory and be overwritten when it replays (seen as a hang of the other trace)."""
         variants = [("decode", True, None), ("decode", False, None)]
+        variants += [("verify", T, None) for T in getattr(self, "verify_widths", ())]
         if self.has_prefill:  # one pair per context bucket of the prefill attention (None: the whole cache)
             # with the lm_head only (~2 ms of a 64-token step): a no-logits copy per bucket would double the trace memory
             variants += [("prefill", True, b) for b in [None] + self.p_buckets]
 
-        def inputs(kind):
+        def inputs(kind, arg=None):
+            if kind == "verify":
+                return self.write_verify_inputs([0] * arg, 0)
             self.write_inputs(0, 0) if kind == "decode" else self.p_write_inputs([0], 0)
 
         def run(kind, logits, b):
+            if kind == "verify":
+                return self.vforward(logits)
             if kind == "decode":
                 return self.forward(logits)
             self.p_bucket = b
             return self.p_forward(logits)
 
         for kind, logits, b in variants:
-            inputs(kind)
+            inputs(kind, logits)
             run(kind, logits, b)
         ttnn.synchronize_device(self.dev)
         for kind, logits, b in variants:
-            inputs(kind)
+            inputs(kind, logits)
             ttnn.synchronize_device(self.dev)
             tid = ttnn.begin_trace_capture(self.dev, cq_id=0)
             out = run(kind, logits, b)
             ttnn.end_trace_capture(self.dev, tid, cq_id=0)
             ttnn.synchronize_device(self.dev)
-            self.traces[logits if kind == "decode" else ("prefill", logits, b)] = (tid, out)
+            if kind == "verify":
+                self.vtraces[logits] = (tid, out)
+            else:
+                self.traces[logits if kind == "decode" else ("prefill", logits, b)] = (tid, out)
         self.p_bucket = None
         self.reset()
         audit.note_device(self.dev)
@@ -985,10 +1088,19 @@ class Engine(PrefillMixin):
             return None
         return self.read_topk(out)
 
-    def read_topk(self, out):
+    def read_topk(self, out, T=None):
         C = len(self.lm_chunks)
+        if T is not None:  # a verify step: [1, C, T, TOPK] -> per token
+            V, I = ttnn.to_torch(out[0]).float()[0], ttnn.to_torch(out[1]).long()[0]
+            return [self._topk_of(V[:, t, :TOPK], I[:, t, :TOPK]) for t in range(T)]
         vv = ttnn.to_torch(out[0]).float().reshape(C, -1)[:, :TOPK]
         ii = ttnn.to_torch(out[1]).long().reshape(C, -1)[:, :TOPK] + torch.arange(C)[:, None] * self.cw
+        return self._topk_of(vv, ii - torch.arange(C)[:, None] * self.cw)
+
+    def _topk_of(self, vv, ii):
+        """Per-chunk top-k values / chunk-local ids [C, TOPK] -> (soft-capped top-k, ids)."""
+        C = len(self.lm_chunks)
+        ii = ii + torch.arange(C)[:, None] * self.cw
         vv, ii = vv.reshape(-1), ii.reshape(-1)
         keep = ii < self.cfg.vocab_unpadded
         vv, ii = vv[keep], ii[keep]

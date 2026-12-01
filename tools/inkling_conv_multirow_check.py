@@ -40,7 +40,7 @@ def main():
                 want.append(g(eng.cvk(tt(x1), st["ha"], d["ta"], tt(b1), out))[0, 0, 0])
             hw = g(st["ha"])
             put()
-            xm, bm = torch.zeros(1, 1, 32, H), torch.zeros(1, 1, 32, H)
+            xm, bm = torch.randn(1, 1, 32, H), torch.randn(1, 1, 32, H)  # rows >= T: stale values
             xm[0, 0, :T], bm[0, 0, :T] = xs, bs
             xm, bm = tt(xm), tt(bm)
             got = g(eng.cvk(xm, st["ha"], d["ta"], bm, out, ntok=T))[0, 0, :T]

@@ -15,7 +15,7 @@
 //   POS  : int32 [8], POS[0] = P0
 // CT: 0 RT(=1), 1 CT, 2 S, 3 NKV, 4 GH, 5 HDT, 6 KVTB, 7 BSL, 8 RING, 9 R, 10 W, 11 SINK, 12 WRT (REL column tiles),
 //     then accessors Q, Kc, Vc, POS, SC, CF, REL, SINKV
-// RT: 0..7 addrs, 8 g, 9 s, 10 sink page, 11 NT
+// RT: 0..7 addrs, 8 g, 9 s, 10 sink page, 11 NT, 12 column tiles of REL (its tile-row stride), 13 sink row step
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -62,6 +62,9 @@ void kernel_main() {
     const uint32_t s = get_arg_val<uint32_t>(9);
     const uint32_t sink_page = get_arg_val<uint32_t>(10);  // tile of SINKV holding the sink logits (row t)
     const uint32_t NT = get_arg_val<uint32_t>(11);
+    const uint32_t RS = get_arg_val<uint32_t>(12);  // column tiles of a REL tile row (the tensor may be narrower than WRT)
+    const uint32_t WRN = RS < WRT ? RS : WRT;
+    const uint32_t SKS = get_arg_val<uint32_t>(13);  // row step of the sink logits (3: q / k / v packed in rows)
 
     constexpr uint32_t TB = 2048;
     constexpr uint32_t C = CT * 32;
@@ -116,9 +119,9 @@ void kernel_main() {
         for (uint32_t t = 0; t < NT; ++t) {
             for (uint32_t h = 0; h < GH; ++h) {
                 const uint32_t hh = g * GH + h;
-                for (uint32_t c = 0; c < WRT; ++c) {
+                for (uint32_t c = 0; c < WRN; ++c) {
                     for (uint32_t f = 0; f < 2; ++f) {
-                        noc.async_read(sREL, crel, 32, {.page_id = t * WRT + c, .offset_bytes = face_off(hh, f)},
+                        noc.async_read(sREL, crel, 32, {.page_id = t * RS + c, .offset_bytes = face_off(hh, f)},
                                        {.offset_bytes = (((t * GH + h) * WRT + c) * 32 + f * 16) * 2});
                     }
                 }
@@ -128,7 +131,7 @@ void kernel_main() {
     const uint32_t skoff = NT * GH * WRT * 32 * 2;
     for (uint32_t t = 0; t < NT; ++t) {  // row t of the sink tile (heads in columns)
         for (uint32_t f = 0; f < 2; ++f) {
-            noc.async_read(sSK, crel, 32, {.page_id = sink_page, .offset_bytes = face_off(t, f)},
+            noc.async_read(sSK, crel, 32, {.page_id = sink_page, .offset_bytes = face_off(t * SKS, f)},
                            {.offset_bytes = skoff + t * 64 + f * 32});
         }
     }
@@ -200,7 +203,7 @@ void kernel_main() {
                         if (dist == -2) {
                             const uint32_t hh = g * GH + h;
                             v = sk[t * 32 + (hh >> 4) * 16 + (hh & 15)];
-                        } else if ((uint32_t)dist < WRT * 32 && (RING || (uint32_t)dist < W)) {
+                        } else if ((uint32_t)dist < WRN * 32 && (RING || (uint32_t)dist < W)) {
                             v = rel[(t * GH + h) * WRT * 32 + (uint32_t)dist];
                         } else {
                             v = 0;
