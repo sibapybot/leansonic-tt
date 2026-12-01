@@ -5,7 +5,7 @@
 // TAPS (DRAM), B (L1), C (DRAM), WCOL (L1).  RT: 0 x, 1 hist, 2 taps, 3 b, 4 consts, 5 j0, 6 NT, 7 use_b,
 // 8 moe (K experts, 0 = off), 9 wcol, 10 column tiles of DN / of a history slot (C / 32), 11 token t, 12 tokens T
 // (> 1: a verify step: see below; not with moe), 13 ACC (DRAM int32: the history
-// slot to read, the first slot to write)
+// slot to read, the first slot to write), 14 the history bank (slots 1..)
 // MoE mode (the post-MLP conv): X = DN [1, K, 32, C] (row 0 of each expert slot): tile j of X is built dense,
 // row k = row 0 of DN tile (k, j0 + j), and E0 is replaced by W (row 0, col k = routing weight k, from row 0 of
 // WCOL tile k), so that "E0 X" = sum_k w_k DN_k: the combine of the experts costs no extra program.
@@ -72,11 +72,13 @@ void kernel_main() {
         noc_async_read_barrier();
         volatile tt_l1_ptr uint32_t* acc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(accb);
         const uint32_t CTA = get_arg_val<uint32_t>(10);  // column tiles of a history slot
-        const uint32_t rpo = acc[0] * CTA;
+        // slot 0 = the history tensor itself (decode / prefill), s >= 1 = rows 32 (s - 1).. of the bank (arg 14)
+        const uint32_t rpo = acc[0] > 0 ? (acc[0] - 1) * CTA : 0;
+        const auto sHr = TensorAccessor(aH, acc[0] > 0 ? get_arg_val<uint32_t>(14) : get_arg_val<uint32_t>(1));
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)) = acc[1] + 1;  // the writer's first slot
         // whole tiles (X / B may be DRAM: 32-byte reads at odd rows are not 64-byte aligned): CB 7 = [hist | X | B]
         for (uint32_t j = 0; j < NT; ++j) {
-            noc.async_read(sH, cs, TB, {.page_id = rpo + j0 + j}, {.offset_bytes = j * TB});
+            noc.async_read(sHr, cs, TB, {.page_id = rpo + j0 + j}, {.offset_bytes = j * TB});
             noc.async_read(sT, ct, TB, {.page_id = j0 + j}, {.offset_bytes = j * TB});
             noc.async_read(sX, cs, TB, {.page_id = j0 + j}, {.offset_bytes = (NT + j) * TB});
             if (use_b) noc.async_read(sB, cs, TB, {.page_id = j0 + j}, {.offset_bytes = (2 * NT + j) * TB});

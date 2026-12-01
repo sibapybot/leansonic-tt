@@ -521,8 +521,7 @@ class Engine(PrefillMixin):
         for st in self.state:
             for k in ("hk", "hv", "hkv", "ha", "hm"):
                 if k in st:
-                    z = self.zeros[st[k].shape[-1]]
-                    ttnn.copy(z if st[k].shape[-2] == 32 else self.zslot[st[k].shape[-1]], st[k])
+                    ttnn.copy(self.zeros[st[k].shape[-1]], st[k])
         self.pos = 0
 
     def snapshot_save(self):
@@ -647,15 +646,18 @@ class Engine(PrefillMixin):
             ks, ko, vs, vo = yk, 0, yv, 0
         if sliding:
             hist = dict(hist_k=st["hkv"], hk_off=0, hist_v=st["hkv"], hv_off=C // 32)
+            bk = bv = st.get("hkv_b")
         else:
             hist = dict(hist_k=st["hk"], hk_off=0, hist_v=st["hv"], hv_off=0, k_dyn=(ks, ko + C // 32),
                         v_dyn=(vs, vo + C // 32))
+            bk, bv = st.get("hk_b"), st.get("hv_b")
         # one program: q * scale -> clip (* tau), r likewise, k / v convolutions (history shifted) -> clip / rms
         T = self.ntok
         q, r, k, v = self.prep(yq, 0, o0 // 32, ks, ko, vs, vo, taps=d["ptaps"], qscale=d["qscale"],
                                rscale=d["rscale"], tau=None if sliding else (self.TAU if T == 1 else self.TAUT[:T]),
                                rows=rows, ntok=T, rstep=3 if rows == (0, 1, 2) else 1,
-                               acc=self.ACC if T > 1 else None, **hist)
+                               acc=self.ACC if T > 1 else None, bank_k=bk if T > 1 else None,
+                               bank_v=bv if T > 1 else None, **hist)
         # one kernel writes this step's K and V rows (kernels/kv_write.cpp; the cache as a single block)
         if sliding:
             (self.kvw1_ring if T == 1 else self.kvw_m[T][0])(k, v, st["kc"], st["vc"], self.D_RING, self.D_PT0)
@@ -791,7 +793,7 @@ class Engine(PrefillMixin):
             if a == c.loop_start - 1:
                 ob = self.cvpre if self.ntok == 1 else self.cvpre_m
             res = self.cvk(o, st["ha"], d["ta"], None if c.boundary(i) else h, rb, ntok=self.ntok,
-                           acc=self.ACC if self.ntok > 1 else None)
+                           acc=self.ACC if self.ntok > 1 else None, bank=st.get("ha_b") if self.ntok > 1 else None)
             if c.boundary(i):
                 NB, nb = N, nb + 1
         else:
@@ -819,7 +821,7 @@ class Engine(PrefillMixin):
             out = self.cvk(dn, st["hm"], d["tm"], res, ob, wcol)  # expert combine + conv + residual
         elif fused:
             out = self.cvk(self.moe(d, x_m), st["hm"], d["tm"], res, ob, ntok=self.ntok,
-                           acc=self.ACC if self.ntok > 1 else None)
+                           acc=self.ACC if self.ntok > 1 else None, bank=st.get("hm_b") if self.ntok > 1 else None)
         else:
             m = self.moe(d, x_m)
             m = self.conv(m, st["hm"], d["tm"])
@@ -861,24 +863,26 @@ class Engine(PrefillMixin):
         self.kvw_m = {T: (KVWriteKernel(self.dev, T, NKV, HD, self.RA, 1, ttnn.bfloat8_b),
                           KVWriteKernel(self.dev, T, NKV, HD, self.SA, 1, ttnn.bfloat8_b)) for T in widths}
         self.artout_m = {T: {a: self.tt(torch.zeros(1, 1, T * 32, H)) for a in self.artout} for T in widths}
-        # conv histories with 9 slots of 32 rows: 0 = decode (and the first verify's input), 1..4 / 5..8 = the two
-        # banks a verify step writes (token t's history in its bank's slot t); ACC = [slot to read, first slot to
-        # write] (set_slots): the next step reads the kept count's slot, so rejected tokens cost nothing to undo
-        self.NSLOT = 9
+        # conv-history slots of verify steps: slot 0 = the history tensor itself (decode / prefill), slots 1..4 / 5..8
+        # = rows 32 (s - 1).. of a bank tensor per history (the two banks a verify step alternates: token t's history
+        # in its bank's slot t); ACC = [slot to read, first slot to write] (set_slots): the next step reads the
+        # kept count's slot, so rejected tokens cost nothing to undo; sync_hist copies a slot back to slot 0
         self.ACC = ttnn.from_torch(torch.zeros(8, dtype=torch.int32), dtype=ttnn.int32, device=self.dev)
-        self.zslot = {}
-        for st, sn in zip(self.state, self.snap):
+        for st in self.state:
             for k in ("hk", "hv", "hkv", "ha", "hm"):
                 if k in st:
-                    n = st[k].shape[-1]
-                    st[k] = ttnn.zeros([1, 1, 32 * self.NSLOT, n], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                                       device=self.dev)
-                    if k in sn:
-                        sn[k] = ttnn.zeros([1, 1, 32 * self.NSLOT, n], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                                           device=self.dev)
-                    if n not in self.zslot:
-                        self.zslot[n] = ttnn.zeros([1, 1, 32 * self.NSLOT, n], dtype=ttnn.bfloat16,
-                                                   layout=ttnn.TILE_LAYOUT, device=self.dev)
+                    st[k + "_b"] = ttnn.zeros([1, 1, 32 * 8, st[k].shape[-1]], dtype=ttnn.bfloat16,
+                                              layout=ttnn.TILE_LAYOUT, device=self.dev)
+
+    def sync_hist(self, slot):
+        """After verify steps: the histories of `slot` (the last kept count's) become slot 0 (decode / prefill)."""
+        if slot == 0:
+            return
+        for st in self.state:
+            for k in ("hk", "hv", "hkv", "ha", "hm"):
+                if k in st:
+                    b = st[k + "_b"]
+                    ttnn.copy(ttnn.slice(b, (0, 0, 32 * (slot - 1), 0), (1, 1, 32 * slot, b.shape[-1])), st[k])
 
     def set_slots(self, read, write):
         """History slots of the next verify step: read slot `read`, write token t's history to `write` + t."""

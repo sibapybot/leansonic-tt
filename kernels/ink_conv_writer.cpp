@@ -1,5 +1,5 @@
 // Inkling decode: short conv + residual — writer: out tiles (CB 16) to OUT, new history tiles (CB 17) to HIST.
-// CT: accessors OUT (L1), HIST (DRAM).  RT: 0 out, 1 hist, 2 j0, 3 NT, 4 token t, 5 tokens T (> 1: a verify step), 6 column tiles of a history slot
+// CT: accessors OUT (L1), HIST (DRAM).  RT: 0 out, 1 hist, 2 j0, 3 NT, 4 token t, 5 tokens T (> 1: a verify step), 6 column tiles of a history slot, 7 the history bank
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -19,7 +19,8 @@ void kernel_main() {
         // slot (first + t) (the reader gives first + 1 in semaphore 1)
         volatile tt_l1_ptr uint32_t* ws = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
         noc_semaphore_wait_min(ws, 1);
-        const uint32_t w0 = *ws - 1, CTA = get_arg_val<uint32_t>(6);
+        const uint32_t w0 = *ws - 1, CTA = get_arg_val<uint32_t>(6);  // slots >= 1: the bank's rows 32 (s - 1)..
+        const auto sHb = TensorAccessor(aH, get_arg_val<uint32_t>(7));
         for (uint32_t j = 0; j < NT; ++j) {
             for (uint32_t t = 0; t < ntok; ++t) {
                 co.wait_front(1);
@@ -27,7 +28,7 @@ void kernel_main() {
                     noc.async_write(co, sO, 32, {.offset_bytes = f * 512},
                                     {.page_id = j0 + j, .offset_bytes = (((t >> 4) * 2 + f) * 256 + (t & 15) * 16) * 2});
                 chn.wait_front(1);
-                noc.async_write(chn, sH, 2048, {.offset_bytes = 0}, {.page_id = (w0 + t) * CTA + j0 + j});
+                noc.async_write(chn, sHb, 2048, {.offset_bytes = 0}, {.page_id = (w0 + t - 1) * CTA + j0 + j});
                 noc.async_write_barrier();
                 co.pop_front(1);
                 chn.pop_front(1);

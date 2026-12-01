@@ -10,9 +10,9 @@
 // RT: 0 src, 1 soff, 2 nrow, 3 hw, 4 nt, 5 conv, 6 hist, 7 hoff, 8 taps, 9 toff, 10 dyn, 11 dsrc, 12 doff,
 //     13 scale, 14 scale addr, 15 tau, 16 tau addr, 17 sc addr, 18 first head, 19 heads (a role may be split
 //     over cores by heads: rows outside [h0, h0 + hn) stay zero), 20 source row (q / k / v from rows 0 / 1 / 2 when
-//     their linear inputs were packed into the rows of one tile), 21 token t of a multi-token (verify) step, 22 -,
-//     23 source row step between tokens, 24 tokens T, 25 ACC (DRAM int32: read slot, first write slot), 26 column
-//     tiles of a history slot. Token t's conv lags l <= t come from source row srow - l * rowstep (the block's
+//     their linear inputs were packed into the rows of one tile), 21 token t of a multi-token (verify) step, 22 the history bank (slots 1..),
+//     23 source row step between tokens, 24 tokens T, 25 ACC (DRAM int32: read slot, first write slot; slot 0 = HIST,
+//     s >= 1 = the bank's rows 32 (s - 1)..), 26 column tiles of a history slot. Token t's conv lags l <= t come from source row srow - l * rowstep (the block's
 //     earlier tokens), lags > t from history row l - t; its new history (rows 1..3 = its lags 0..2) goes to its slot.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -100,19 +100,24 @@ void kernel_main() {
         }
         const uint32_t tok = get_arg_val<uint32_t>(21);
         const uint32_t rstep = get_arg_val<uint32_t>(23), ntok = get_arg_val<uint32_t>(24);
-        // a verify step (ntok > 1): the history is read from slot ACC[0] and token tok's new history is written to
-        // slot ACC[1] + tok (slot s = rows 32 s.. of the history tensor, CTH column tiles per slot): every
-        // token's cores write their own slot, the next step reads the slot of the kept count (rollback for free)
-        uint32_t rpo = 0, wpo = 0;
+        // a verify step (ntok > 1): every token's cores write their own history slot, the next step reads the slot
+        // of the kept count (rollback for free). Slot 0 = the history tensor itself (decode / prefill), slots s >= 1 = rows 32 (s - 1).. of
+        // the bank tensor (arg 22); reads from slot ACC[0], token tok writes slot ACC[1] + tok (always >= 1)
+        uint32_t rpo = 0, wpo = 0, ra = get_arg_val<uint32_t>(6), wa = ra;
         if (ntok > 1) {
             const uint32_t accb = cscr.get_write_ptr() + 6 * 2048 - 64;  // last 64 bytes of the scratch
             noc_async_read(get_noc_addr_from_bank_id<true>(0, get_arg_val<uint32_t>(25)), accb, 32);
             noc_async_read_barrier();
             volatile tt_l1_ptr uint32_t* acc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(accb);
-            const uint32_t cth = get_arg_val<uint32_t>(26);
-            rpo = acc[0] * cth;
-            wpo = (acc[1] + tok) * cth;
+            const uint32_t cth = get_arg_val<uint32_t>(26), bank = get_arg_val<uint32_t>(22);
+            if (acc[0] > 0) {
+                ra = bank;
+                rpo = (acc[0] - 1) * cth;
+            }
+            wa = bank;
+            wpo = (acc[1] + tok - 1) * cth;
         }
+        const auto sHr = TensorAccessor(aD, ra), sHw = TensorAccessor(aD, wa);
         ch.reserve_back(3 * nt);
         const uint32_t hb = ch.get_write_ptr();
         zero(hb, 3 * nt * TB);
@@ -131,9 +136,9 @@ void kernel_main() {
             for (uint32_t d = 0; d < nt; ++d) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     const uint32_t o = ((h * nt + d) * 2 + f) * 128;
-                    noc.async_read(sH, cscr, 64, {.page_id = rpo + hoff + h * nt + d, .offset_bytes = face_off(0, f)},
+                    noc.async_read(sHr, cscr, 64, {.page_id = rpo + hoff + h * nt + d, .offset_bytes = face_off(0, f)},
                                    {.offset_bytes = o});
-                    noc.async_read(sH, cscr, 64, {.page_id = rpo + hoff + h * nt + d, .offset_bytes = face_off(2, f)},
+                    noc.async_read(sHr, cscr, 64, {.page_id = rpo + hoff + h * nt + d, .offset_bytes = face_off(2, f)},
                                    {.offset_bytes = o + 64});
                 }
             }
@@ -158,9 +163,9 @@ void kernel_main() {
             for (uint32_t d = 0; d < nt; ++d) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     const uint32_t o = ((h * nt + d) * 2 + f) * 128;
-                    noc.async_write(cscr, sH, 64, {.offset_bytes = o},
+                    noc.async_write(cscr, sHw, 64, {.offset_bytes = o},
                                     {.page_id = wpo + hoff + h * nt + d, .offset_bytes = face_off(0, f)});
-                    noc.async_write(cscr, sH, 64, {.offset_bytes = o + 64},
+                    noc.async_write(cscr, sHw, 64, {.offset_bytes = o + 64},
                                     {.page_id = wpo + hoff + h * nt + d, .offset_bytes = face_off(2, f)});
                 }
             }

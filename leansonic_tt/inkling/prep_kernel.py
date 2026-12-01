@@ -79,12 +79,13 @@ class InkPrep:
         return self.outs[T]
 
     def __call__(self, q_src, q_off, r_off, k_src, k_off, v_src, v_off, hist_k, hk_off, hist_v, hv_off, taps,
-                 qscale, rscale, tau=None, k_dyn=None, v_dyn=None, rows=(0, 0, 0), ntok=1, rstep=1, acc=None):
+                 qscale, rscale, tau=None, k_dyn=None, v_dyn=None, rows=(0, 0, 0), ntok=1, rstep=1, acc=None,
+                 bank_k=None, bank_v=None):
         """rows: source rows of q (and r), k, v (their linear inputs packed into rows of one tile)."""
         """ntok > 1: tokens t = 0..ntok-1 (a verify step) in source rows rows[.] + t * rstep, one copy of the cores per
         token; outputs [1, 1, ntok * 32, .] (token t in tile row t); the conv history is read from slot acc[0] and
-        token t's new history written to slot acc[1] + t (acc: DRAM int32 [8]; slots of 32 rows in the history
-        tensors, see Engine.init_verify).
+        token t's new history written to slot acc[1] + t (acc: DRAM int32 [8]; slot 0 = hist_*, slot s >= 1 = rows
+        32 (s - 1).. of bank_* (Engine.init_verify)).
         *_src: L1 tile tensors (row 0 = the token); *_off: column tile offsets; hist_*: DRAM [1,1,32,C] histories
         with column tile offsets; taps: taps_tensor(); tau: [1,1,1,1] DRAM or None; *_dyn: (src, col tile) of the
         32 dynamic conv weights (full layers) or None. Returns (QO, RO, KO, VO)."""
@@ -99,6 +100,7 @@ class InkPrep:
         ]
         QO, RO, KO, VO = self._out(ntok)
         roles = [r[:-1] + (o,) for r, o in zip(roles, (QO, RO, KO, VO))]
+        banks = (None, None, bank_k, bank_v)
         r_rt, c_rt, w_rt = [], [], []
         orr = lambda t: (t if t is not None else dummy_d).buffer_address()
         n = len(self.coords)
@@ -114,14 +116,16 @@ class InkPrep:
                                   (dyn[0] if dyn is not None else src).buffer_address(),
                                   dyn[1] if dyn is not None else 0, int(scl is not None), orr(scl), use_tau, orr(tau_t),
                                   self.sc.buffer_address(), h0, hn, rows[(0, 0, 1, 2)[role]] + t * rstep,
-                                  t, 0, rstep, ntok, acc.buffer_address() if acc is not None else 0,
+                                  t, banks[role].buffer_address() if banks[role] is not None else 0, rstep, ntok,
+                                  acc.buffer_address() if acc is not None else 0,
                                   (hist.shape[-1] // 32) if hist is not None else 0]))
             c_rt.append(((x, y), [nt, int(hist is not None), int(dyn is not None), int(scl is not None), use_tau,
                                   mode, fbits(thr), fbits(thr * thr), fbits(1.0 / hw), fbits(self.eps),
                                   fbits(1.0 / 3.0)]))
             w_rt.append(((x, y), [out.buffer_address(), nt, h0, hn, int(hn == nrow), t * nt]))
         taus = list(tau) if isinstance(tau, (list, tuple)) else [tau]
-        dram = [t for t in [hist_k, hist_v, taps, qscale, rscale] + taus + [self.sc, acc] if t is not None]
+        dram = [t for t in [hist_k, hist_v, bank_k, bank_v, taps, qscale, rscale] + taus + [self.sc, acc]
+                if t is not None]
         l1 = [q_src, k_src, v_src] + [d[0] for d in (k_dyn, v_dyn) if d is not None]
         r_ct = ttnn.TensorAccessorArgs(q_src).get_compile_time_args() + \
             ttnn.TensorAccessorArgs(taps).get_compile_time_args()

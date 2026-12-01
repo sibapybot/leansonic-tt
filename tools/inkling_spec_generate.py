@@ -211,6 +211,7 @@ def main():
                 tot["cycles"] += 1
             ttnn.synchronize_device(dev)
             tot["spec_t"] += time.perf_counter() - t0
+            eng.sync_hist(rslot)  # the kept slot back to the decode / prefill histories
             if a.profile:
                 cyc = tot["cycles"]
                 print("  per cycle: " + ", ".join(f"{k} {v / cyc * 1e3:.2f} ms" for k, v in prof.items()), flush=True)

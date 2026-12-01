@@ -47,11 +47,12 @@ class InkConv:
         self.consts = ttnn.from_torch(m, dtype=bf, layout=ttnn.TILE_LAYOUT, device=dev,
                                       memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    def __call__(self, x, hist, taps, b, out, wcol=None, ntok=1, acc=None):
+    def __call__(self, x, hist, taps, b, out, wcol=None, ntok=1, acc=None, bank=None):
         """wcol (MoE mode): x = the down projections [1, K, 32, C] (L1), wcol [1, K, 1, 1] bf16 tiles (L1, value at
         [0, 0]): the conv input is sum_k wcol_k x_k.
         ntok > 1: tokens in rows 0..ntok-1 of x / b / out (a verify step; one copy of the cores per token, the
-        history read from slot acc[0], token t's written to slot acc[1] + t: acc DRAM int32 [8])."""
+        history read from slot acc[0], token t's written to slot acc[1] + t: acc DRAM int32 [8]; slot 0 = hist,
+        s >= 1 = rows 32 (s - 1).. of bank)."""
         assert ntok == 1 or wcol is None
         coords = self.coords
         cores = _cores(coords)
@@ -70,9 +71,11 @@ class InkConv:
             r_rt.append(((cx, cy), [x.buffer_address(), hist.buffer_address(), taps.buffer_address(), bb.buffer_address(),
                                     self.consts.buffer_address(), j0, self.NT, int(b is not None), moe,
                                     (wcol if wcol is not None else x).buffer_address(), self.CT, t, ntok,
-                                    acc.buffer_address() if acc is not None else 0]))
+                                    acc.buffer_address() if acc is not None else 0,
+                                    bank.buffer_address() if bank is not None else 0]))
             c_rt.append(((cx, cy), [self.NT, int(b is not None), ntok]))
-            w_rt.append(((cx, cy), [out.buffer_address(), hist.buffer_address(), j0, self.NT, t, ntok, self.CT]))
+            w_rt.append(((cx, cy), [out.buffer_address(), hist.buffer_address(), j0, self.NT, t, ntok, self.CT,
+                                    bank.buffer_address() if bank is not None else 0]))
         prog = ttnn.ProgramDescriptor(kernels=[
             K("ink_conv_reader.cpp", r_ct, r_rt, ttnn.ReaderConfigDescriptor()),
             K("ink_conv_writer.cpp", w_ct, w_rt, ttnn.WriterConfigDescriptor()),
@@ -80,6 +83,6 @@ class InkConv:
         ], cbs=self.cbs if ntok == 1 else self.cbs_t(ntok),
             semaphores=[ttnn.SemaphoreDescriptor(id=1, core_ranges=cores, initial_value=0)] if ntok > 1 else [])
         ins = [x, hist, taps] + ([b] if b is not None else []) + [self.consts] + ([wcol] if wcol is not None else []) \
-            + ([acc] if acc is not None else [])
+            + ([acc] if acc is not None else []) + ([bank] if bank is not None else [])
         ttnn.generic_op(ins + [out], prog)
         return out
