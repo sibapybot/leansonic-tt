@@ -28,7 +28,7 @@ class InkConv:
         NT = self.NT
         self.cbs = [_cbd(cores, 0, NT, bf), _cbd(cores, 1, NT, bf), _cbd(cores, 2, NT, bf), _cbd(cores, 3, NT, bf),
                     _cbd(cores, 4, 3, bf), _cbd(cores, 5, 1, bf), _cbd(cores, 6, 1, bf), _cbd(cores, 16, 2, bf),
-                    _cbd(cores, 17, 2, bf), _cbd(cores, 7, 3 * NT, bf)]  # 7: scratch (verify: old history, X, B)
+                    _cbd(cores, 17, 2, bf), _cbd(cores, 7, 3 * NT + 1, bf)]  # 7: scratch (verify: old history, X, B, ACC)
         c = ttnn.ComputeConfigDescriptor()
         c.math_fidelity = ttnn.MathFidelity.HiFi4
         c.fp32_dest_acc_en = True
@@ -42,15 +42,14 @@ class InkConv:
         self.consts = ttnn.from_torch(m, dtype=bf, layout=ttnn.TILE_LAYOUT, device=dev,
                                       memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    def __call__(self, x, hist, taps, b, out, wcol=None, ntok=1):
+    def __call__(self, x, hist, taps, b, out, wcol=None, ntok=1, acc=None):
         """wcol (MoE mode): x = the down projections [1, K, 32, C] (L1), wcol [1, K, 1, 1] bf16 tiles (L1, value at
         [0, 0]): the conv input is sum_k wcol_k x_k.
         ntok > 1: tokens in rows 0..ntok-1 of x / b / out (a verify step; one copy of the cores per token, the
-        history written as if every token is kept)."""
+        history read from slot acc[0], token t's written to slot acc[1] + t: acc DRAM int32 [8])."""
         assert ntok == 1 or wcol is None
         n = len(self.coords)
         coords = [(i % self.grid.x, self.grid.y - 2 - i // self.grid.x) for i in range(n * ntok)]
-        noc = [self.dev.worker_core_from_logical_core(ttnn.CoreCoord(*xy)) for xy in coords] if ntok > 1 else None
         cores = _cores(coords)
         K = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -65,13 +64,12 @@ class InkConv:
         for i, (cx, cy) in enumerate(coords):
             t, ci = i // n, i % n
             j0 = ci * self.NT
-            last = noc[(ntok - 1) * n + ci] if ntok > 1 else None
             r_rt.append(((cx, cy), [x.buffer_address(), hist.buffer_address(), taps.buffer_address(), bb.buffer_address(),
                                     self.consts.buffer_address(), j0, self.NT, int(b is not None), moe,
-                                    (wcol if wcol is not None else x).buffer_address(), self.CT, t, ntok]
-                                   + ([last.x, last.y] if last is not None else [0, 0])))
+                                    (wcol if wcol is not None else x).buffer_address(), self.CT, t, ntok,
+                                    acc.buffer_address() if acc is not None else 0]))
             c_rt.append(((cx, cy), [self.NT, int(b is not None)]))
-            w_rt.append(((cx, cy), [out.buffer_address(), hist.buffer_address(), j0, self.NT, t, ntok]))
+            w_rt.append(((cx, cy), [out.buffer_address(), hist.buffer_address(), j0, self.NT, t, ntok, self.CT]))
         prog = ttnn.ProgramDescriptor(kernels=[
             K("ink_conv_reader.cpp", r_ct, r_rt, ttnn.ReaderConfigDescriptor()),
             K("ink_conv_writer.cpp", w_ct, w_rt, ttnn.WriterConfigDescriptor()),
@@ -79,7 +77,8 @@ class InkConv:
         ], cbs=self.cbs if ntok == 1 else [ttnn.CBDescriptor(total_size=c.total_size, core_ranges=cores,
                                                              format_descriptors=list(c.format_descriptors))
                                            for c in self.cbs],
-            semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0)] if ntok > 1 else [])
-        ins = [x, hist, taps] + ([b] if b is not None else []) + [self.consts] + ([wcol] if wcol is not None else [])
+            semaphores=[ttnn.SemaphoreDescriptor(id=1, core_ranges=cores, initial_value=0)] if ntok > 1 else [])
+        ins = [x, hist, taps] + ([b] if b is not None else []) + [self.consts] + ([wcol] if wcol is not None else []) \
+            + ([acc] if acc is not None else [])
         ttnn.generic_op(ins + [out], prog)
         return out

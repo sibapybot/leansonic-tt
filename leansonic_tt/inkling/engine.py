@@ -521,7 +521,8 @@ class Engine(PrefillMixin):
         for st in self.state:
             for k in ("hk", "hv", "hkv", "ha", "hm"):
                 if k in st:
-                    ttnn.copy(self.zeros[st[k].shape[-1]], st[k])
+                    z = self.zeros[st[k].shape[-1]]
+                    ttnn.copy(z if st[k].shape[-2] == 32 else self.zslot[st[k].shape[-1]], st[k])
         self.pos = 0
 
     def snapshot_save(self):
@@ -653,7 +654,8 @@ class Engine(PrefillMixin):
         T = self.ntok
         q, r, k, v = self.prep(yq, 0, o0 // 32, ks, ko, vs, vo, taps=d["ptaps"], qscale=d["qscale"],
                                rscale=d["rscale"], tau=None if sliding else (self.TAU if T == 1 else self.TAUT[:T]),
-                               rows=rows, ntok=T, rstep=3 if rows == (0, 1, 2) else 1, **hist)
+                               rows=rows, ntok=T, rstep=3 if rows == (0, 1, 2) else 1,
+                               acc=self.ACC if T > 1 else None, **hist)
         # one kernel writes this step's K and V rows (kernels/kv_write.cpp; the cache as a single block)
         if sliding:
             (self.kvw1_ring if T == 1 else self.kvw_m[T][0])(k, v, st["kc"], st["vc"], self.D_RING, self.D_PT0)
@@ -787,7 +789,8 @@ class Engine(PrefillMixin):
             rb, ob = self.cvbuf[(2 * a) % 3], self.cvbuf[(2 * a + 1) % 3]
             if a == c.loop_start - 1:
                 ob = self.cvpre
-            res = self.cvk(o, st["ha"], d["ta"], None if c.boundary(i) else h, rb, ntok=self.ntok)
+            res = self.cvk(o, st["ha"], d["ta"], None if c.boundary(i) else h, rb, ntok=self.ntok,
+                           acc=self.ACC if self.ntok > 1 else None)
             if c.boundary(i):
                 NB, nb = N, nb + 1
         else:
@@ -814,7 +817,8 @@ class Engine(PrefillMixin):
             dn, wcol = self.moe(d, x_m, combine=False)
             out = self.cvk(dn, st["hm"], d["tm"], res, ob, wcol)  # expert combine + conv + residual
         elif fused:
-            out = self.cvk(self.moe(d, x_m), st["hm"], d["tm"], res, ob, ntok=self.ntok)
+            out = self.cvk(self.moe(d, x_m), st["hm"], d["tm"], res, ob, ntok=self.ntok,
+                           acc=self.ACC if self.ntok > 1 else None)
         else:
             m = self.moe(d, x_m)
             m = self.conv(m, st["hm"], d["tm"])
@@ -854,6 +858,29 @@ class Engine(PrefillMixin):
         self.kvw_m = {T: (KVWriteKernel(self.dev, T, NKV, HD, self.RA, 1, ttnn.bfloat8_b),
                           KVWriteKernel(self.dev, T, NKV, HD, self.SA, 1, ttnn.bfloat8_b)) for T in widths}
         self.artout_m = {T: {a: self.tt(torch.zeros(1, 1, T * 32, H)) for a in self.artout} for T in widths}
+        # conv histories with 9 slots of 32 rows: 0 = decode (and the first verify's input), 1..4 / 5..8 = the two
+        # banks a verify step writes (token t's history in its bank's slot t); ACC = [slot to read, first slot to
+        # write] (set_slots): the next step reads the kept count's slot, so rejected tokens cost nothing to undo
+        self.NSLOT = 9
+        self.ACC = ttnn.from_torch(torch.zeros(8, dtype=torch.int32), dtype=ttnn.int32, device=self.dev)
+        self.zslot = {}
+        for st, sn in zip(self.state, self.snap):
+            for k in ("hk", "hv", "hkv", "ha", "hm"):
+                if k in st:
+                    n = st[k].shape[-1]
+                    st[k] = ttnn.zeros([1, 1, 32 * self.NSLOT, n], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                       device=self.dev)
+                    if k in sn:
+                        sn[k] = ttnn.zeros([1, 1, 32 * self.NSLOT, n], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                           device=self.dev)
+                    if n not in self.zslot:
+                        self.zslot[n] = ttnn.zeros([1, 1, 32 * self.NSLOT, n], dtype=ttnn.bfloat16,
+                                                   layout=ttnn.TILE_LAYOUT, device=self.dev)
+
+    def set_slots(self, read, write):
+        """History slots of the next verify step: read slot `read`, write token t's history to `write` + t."""
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([read, write] + [0] * 6, dtype=torch.int32),
+                                                        dtype=ttnn.int32), self.ACC)
 
     def write_verify_inputs(self, tokens, pos):
         """Tokens at positions pos.. (a verify step of len(tokens) rows)."""

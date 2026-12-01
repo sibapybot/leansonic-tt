@@ -1,0 +1,143 @@
+"""Greedy speculative decoding with the device draft (draft.py) and the verify step (Engine.verify): tokens per
+second against plain greedy decoding, and the check that both produce the same tokens.
+
+    python tools/inkling_spec_generate.py [--k 2] [--new 160]
+
+Per prompt: the prompt one decode step per token (each committed to the draft's context); plain greedy decoding
+of --new tokens (timed); then from the same prompt state, speculative cycles (timed): the draft proposes k tokens
+after the anchor, one verify step of k + 1 tokens, the kept prefix + the target's next token, the kept rows
+committed to the draft, the conv-history slot of the kept count read by the next step.
+"""
+import argparse
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from tools.inkling_spec_accept import PROMPTS  # noqa: E402
+
+
+def greedy(v, i):
+    """argmax of a (values, ids) top-k; among equal maxima the lowest id (as InklingGenerator)."""
+    return int(i[v == v[0]].min())
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--k", type=int, default=2)
+    ap.add_argument("--new", type=int, default=160)
+    ap.add_argument("--prompts", type=int, default=len(PROMPTS))
+    ap.add_argument("--profile", action="store_true", help="host wall time per phase of a cycle (synchronizing)")
+    a = ap.parse_args()
+    import ttnn
+    from transformers import AutoTokenizer
+
+    from leansonic_tt.inkling.chat import encode
+    from leansonic_tt.inkling.draft import Draft
+    from leansonic_tt.inkling.engine import Engine
+    from leansonic_tt.paths import CACHE, MODEL_DIR
+    tok = AutoTokenizer.from_pretrained(MODEL_DIR)
+    K, T = a.k, a.k + 1
+    dev = ttnn.open_device(device_id=0, l1_small_size=24576, trace_region_size=1024 << 20)
+    tot = dict(plain_t=0.0, plain_n=0, spec_t=0.0, spec_n=0, cycles=0, same=0)
+    try:
+        eng = Engine(dev, MODEL_DIR, CACHE, max_seq=8192, log=lambda *_: None, prefill=False)
+        dr = Draft(eng)
+        eng.set_feature_apps(dr.visits)
+        eng.init_verify((T,))
+        dr.write_commit_inputs(0, 1)  # compile the draft before any trace exists
+        dr.commit(eng.FEATS)
+        dr.write_inputs(0, 1)
+        dr.forward(K)
+        ttnn.synchronize_device(dev)
+        eng.capture()
+        tr = {}
+        for name, fn in (("commit", lambda: dr.commit(eng.FEATS)), ("draft", lambda: dr.forward(K))):
+            tid = ttnn.begin_trace_capture(dev, cq_id=0)
+            out = fn()
+            ttnn.end_trace_capture(dev, tid, cq_id=0)
+            tr[name] = (tid, out)
+        ttnn.synchronize_device(dev)
+        run = lambda name: ttnn.execute_trace(dev, tr[name][0], cq_id=0, blocking=False)
+        for text, effort in PROMPTS[:a.prompts]:
+            ids = encode(tok, [{"role": "user", "content": text}], effort)
+            eng.reset()
+            v = i = None
+            for p, t in enumerate(ids):  # the prompt, committed to the draft position by position
+                v, i = eng.step(t)
+                dr.write_commit_inputs(p, 1)
+                run("commit")
+            eng.snapshot_save()
+            first = greedy(v, i)
+            # plain greedy
+            out, nxt = [], first
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter()
+            while len(out) < a.new:
+                out.append(nxt)
+                v, i = eng.step(nxt)
+                nxt = greedy(v, i)
+            tot["plain_t"] += time.perf_counter() - t0
+            tot["plain_n"] += len(out)
+            # speculative (the draft context of the prompt is unchanged: plain decoding committed nothing)
+            eng.snapshot_load()
+            spec, anchor, p = [], first, len(ids)
+            rslot, bank = 0, 0
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter()
+            prof = {}
+            mark = [time.perf_counter()]
+
+            def lap(name):
+                if a.profile:
+                    ttnn.synchronize_device(dev)
+                    t = time.perf_counter()
+                    prof[name] = prof.get(name, 0.0) + t - mark[0]
+                    mark[0] = t
+            while len(spec) < a.new:
+                dr.write_inputs(anchor, p)
+                lap("draft inputs")
+                run("draft")
+                lap("draft (device)")
+                drafts = [int(ttnn.to_torch(x).flatten()[0]) for x in tr["draft"][1]]
+                lap("draft read")
+                eng.pos = p
+                wbase = 1 + 4 * bank
+                eng.set_slots(rslot, wbase)
+                eng.write_verify_inputs([anchor] + drafts, p)
+                lap("verify inputs")
+                ttnn.execute_trace(dev, eng.vtraces[T][0], cq_id=0, blocking=False)
+                lap("verify (device)")
+                rows = eng.read_topk(eng.vtraces[T][1], T)
+                lap("verify read")
+                kept = 0
+                while kept < K and greedy(*rows[kept]) == drafts[kept]:
+                    kept += 1
+                spec += [anchor] + drafts[:kept]
+                dr.write_commit_inputs(p, kept + 1)
+                lap("commit inputs")
+                run("commit")
+                lap("commit (device)")
+                anchor = greedy(*rows[kept])
+                p += kept + 1
+                rslot, bank = wbase + kept, 1 - bank
+                tot["cycles"] += 1
+            ttnn.synchronize_device(dev)
+            tot["spec_t"] += time.perf_counter() - t0
+            if a.profile:
+                cyc = tot["cycles"]
+                print("  per cycle: " + ", ".join(f"{k} {v / cyc * 1e3:.2f} ms" for k, v in prof.items()), flush=True)
+            spec = spec[:a.new]
+            tot["spec_n"] += len(spec)
+            same = spec == out
+            tot["same"] += int(same)
+            print(f"{len(out)} tokens: same as plain {same}; {tok.decode(spec[:60])[:90]!r}", flush=True)
+    finally:
+        ttnn.close_device(dev)
+    pt, st_ = tot["plain_n"] / tot["plain_t"], tot["spec_n"] / tot["spec_t"]
+    print(f"plain greedy: {pt:.1f} tok/s; speculative k={K}: {st_:.1f} tok/s ({st_ / pt:.2f}x), "
+          f"{tot['spec_n'] / tot['cycles']:.2f} tokens per cycle, outputs equal {tot['same']}/{a.prompts}")
+
+
+if __name__ == "__main__":
+    main()

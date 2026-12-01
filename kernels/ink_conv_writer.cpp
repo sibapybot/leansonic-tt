@@ -1,5 +1,5 @@
 // Inkling decode: short conv + residual — writer: out tiles (CB 16) to OUT, new history tiles (CB 17) to HIST.
-// CT: accessors OUT (L1), HIST (DRAM).  RT: 0 out, 1 hist, 2 j0, 3 NT, 4 token t, 5 tokens T (> 1: a verify step)
+// CT: accessors OUT (L1), HIST (DRAM).  RT: 0 out, 1 hist, 2 j0, 3 NT, 4 token t, 5 tokens T (> 1: a verify step), 6 column tiles of a history slot
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -15,16 +15,17 @@ void kernel_main() {
     const uint32_t tok = get_arg_val<uint32_t>(4), ntok = get_arg_val<uint32_t>(5);
     Noc noc;
     CircularBuffer co(16), chn(17);
-    if (ntok > 1) {  // row 0 of the result -> row tok of OUT; the last token writes the history after the others read it
-        const bool whist = tok + 1 == ntok;
-        if (whist) noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), ntok - 1);
+    if (ntok > 1) {  // row 0 of the result -> row tok of OUT; the new history to the slot the reader gives
+        volatile tt_l1_ptr uint32_t* ws = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+        noc_semaphore_wait_min(ws, 1);
+        const uint32_t wpo = (*ws - 1) * get_arg_val<uint32_t>(6);  // slot * column tiles of a slot
         for (uint32_t j = 0; j < NT; ++j) {
             co.wait_front(1);
             for (uint32_t f = 0; f < 2; ++f)
                 noc.async_write(co, sO, 32, {.offset_bytes = f * 512},
                                 {.page_id = j0 + j, .offset_bytes = (((tok >> 4) * 2 + f) * 256 + (tok & 15) * 16) * 2});
             chn.wait_front(1);
-            if (whist) noc.async_write(chn, sH, 2048, {.offset_bytes = 0}, {.page_id = j0 + j});
+            noc.async_write(chn, sH, 2048, {.offset_bytes = 0}, {.page_id = wpo + j0 + j});
             noc.async_write_barrier();
             co.pop_front(1);
             chn.pop_front(1);
