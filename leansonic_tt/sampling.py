@@ -6,7 +6,7 @@ import os
 
 import torch
 
-from .model import TOPK
+TOPK = 64  # top-k logits per row from the device (leansonic_tt/inkling/engine.py TOPK)
 
 # Qwen3.8-27B model card, "best practices". presence_penalty 1.5 in the non-thinking mode is there "to reduce
 # endless repetition"; generation_config.json has the thinking values without the penalty.

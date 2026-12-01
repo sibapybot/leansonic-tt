@@ -44,7 +44,7 @@ L1 = ttnn.L1_MEMORY_CONFIG
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 NEG = -1e9
 U, UWP = ttnn.UnaryOpType, ttnn.UnaryWithParam
-TOPK = 64
+from ..sampling import TOPK  # noqa: E402  (top-k logits per row, shared with the host sampler)
 LM_CHUNKS = 8
 
 

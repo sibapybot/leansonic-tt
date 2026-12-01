@@ -141,3 +141,27 @@ class DraftRef:
             prev = int(logits.argmax())
             out.append(prev)
         return out
+
+    @torch.no_grad()
+    def logits(self, feats, anchor, p0, prevs=None):
+        """Soft-capped draft logits [block - 1, V] for positions p0 + 1 .., with the Markov chain fed the given
+        previous tokens (prevs[i] = the token at p0 + i; prevs[0] = anchor) instead of its own picks: the draft
+        distributions when every earlier draft was accepted. prevs=None: its own greedy picks (as draft()).
+        The context must be set (set_context with features of at least positions < p0)."""
+        hid = self.hidden(anchor, p0)[1:]
+        base = hid @ self.lm.T
+        mh = "markov_head."
+        W, b = self.w[mh + "rnn_proj.weight"], self.w[mh + "rnn_proj.bias"]
+        r = self.rank
+        f_rnn = self.mix(feats[p0 - 1:p0], self.L, self.w[mh + "dflare_norm.weight"])
+        ctx = torch.cat([hid, f_rnn.expand_as(hid)], dim=-1) @ W[:, 2 * r:].T + b
+        state = torch.zeros(r)
+        out = []
+        for i in range(hid.shape[0]):
+            prev = (anchor if i == 0 else int(out[-1].argmax())) if prevs is None else prevs[i]
+            raw = ctx[i] + torch.cat([state, self.w[mh + "markov_w1.weight"][prev]]) @ W[:, :2 * r].T
+            gate, cand, o = raw[:r], raw[r:2 * r], raw[2 * r:]
+            g = torch.sigmoid(gate)
+            state = g * state + (1 - g) * torch.tanh(cand)
+            out.append(torch.tanh((base[i] + self.fold_b + self.fold_w @ torch.tanh(o)) / self.softcap) * self.softcap)
+        return torch.stack(out)
