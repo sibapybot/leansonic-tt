@@ -31,6 +31,7 @@ class InkPrep:
             [(2, h, 2) for h in range(0, 8, 2)] + [(3, h, 2) for h in range(0, 8, 2)]
         if NH != 24 or NKV != 8:
             self.split = [(r, 0, NH if r < 2 else NKV) for r in range(4)]
+        self.grid = grid
         self.coords = [(i % grid.x, grid.y - 1 - i // grid.x) for i in range(len(self.split))]
         cores = _cores(self.coords)
         bf, f32 = ttnn.bfloat16, ttnn.float32
@@ -49,6 +50,8 @@ class InkPrep:
         z = lambda r, w: ttnn.from_torch(torch.zeros(1, 1, r, w), dtype=bf, layout=ttnn.TILE_LAYOUT, device=dev,
                                          memory_config=L1)
         self.QO, self.RO, self.KO, self.VO = z(NH, HD), z(NH, DR), z(NKV, HD), z(NKV, HD)
+        self.outs = {1: (self.QO, self.RO, self.KO, self.VO)}  # per token count: [1, 1, T * 32, .] (token t in tile row t)
+        self.zt = z
         sc = torch.zeros(32, 32)
         sc[0, :] = 1.0
         sc[16, :] = 1.0
@@ -68,10 +71,19 @@ class InkPrep:
         return ttnn.from_torch(out, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
                                memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
+    def _out(self, T):
+        if T not in self.outs:
+            z, HD, DR = self.zt, self.HD, self.DR
+            self.outs[T] = (z(T * 32, HD), z(T * 32, DR), z(T * 32, HD), z(T * 32, HD))
+        return self.outs[T]
+
     def __call__(self, q_src, q_off, r_off, k_src, k_off, v_src, v_off, hist_k, hk_off, hist_v, hv_off, taps,
-                 qscale, rscale, tau=None, k_dyn=None, v_dyn=None, rows=(0, 0, 0)):
+                 qscale, rscale, tau=None, k_dyn=None, v_dyn=None, rows=(0, 0, 0), ntok=1, rstep=1):
         """rows: source rows of q (and r), k, v (their linear inputs packed into rows of one tile)."""
-        """*_src: L1 tile tensors (row 0 = the token); *_off: column tile offsets; hist_*: DRAM [1,1,32,C] histories
+        """ntok > 1: tokens t = 0..ntok-1 (a verify step) in source rows rows[.] + t * rstep, one copy of the cores per
+        token; outputs [1, 1, ntok * 32, .] (token t in tile row t); the conv history is written by the last token's
+        cores (as if every token is kept).
+        *_src: L1 tile tensors (row 0 = the token); *_off: column tile offsets; hist_*: DRAM [1,1,32,C] histories
         with column tile offsets; taps: taps_tensor(); tau: [1,1,1,1] DRAM or None; *_dyn: (src, col tile) of the
         32 dynamic conv weights (full layers) or None. Returns (QO, RO, KO, VO)."""
         NH, NKV, HD, DR = self.NH, self.NKV, self.HD, self.DR
@@ -83,26 +95,35 @@ class InkPrep:
             (k_src, k_off, NKV, HD, HD // 32, hist_k, hk_off, 0, k_dyn, None, 0, self.qk_clip, self.KO),
             (v_src, v_off, NKV, HD, HD // 32, hist_v, hv_off, 16, v_dyn, None, 1, 0.0, self.VO),
         ]
+        QO, RO, KO, VO = self._out(ntok)
+        roles = [r[:-1] + (o,) for r, o in zip(roles, (QO, RO, KO, VO))]
         r_rt, c_rt, w_rt = [], [], []
         orr = lambda t: (t if t is not None else dummy_d).buffer_address()
-        for (x, y), (role, h0, hn) in zip(self.coords, self.split):
+        n = len(self.coords)
+        coords = [(i % self.grid.x, self.grid.y - 1 - i // self.grid.x) for i in range(n * ntok)]
+        noc = [self.dev.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for x, y in coords]
+        for i, (x, y) in enumerate(coords):
+            t, ci = i // n, i % n
+            role, h0, hn = self.split[ci]
             src, soff, nrow, hw, nt, hist, hoff, toff, dyn, scl, mode, thr, out = roles[role]
             use_tau = int(tau is not None and hist is None)  # q and r of full layers
+            last = noc[(ntok - 1) * n + ci]
             r_rt.append(((x, y), [src.buffer_address(), soff, nrow, hw, nt, int(hist is not None), orr(hist), hoff,
                                   taps.buffer_address(), toff, int(dyn is not None),
                                   (dyn[0] if dyn is not None else src).buffer_address(),
                                   dyn[1] if dyn is not None else 0, int(scl is not None), orr(scl), use_tau, orr(tau),
-                                  self.sc.buffer_address(), h0, hn, rows[(0, 0, 1, 2)[role]]]))
+                                  self.sc.buffer_address(), h0, hn, rows[(0, 0, 1, 2)[role]] + t * rstep,
+                                  t, int(t == ntok - 1), rstep, ntok, last.x, last.y]))
             c_rt.append(((x, y), [nt, int(hist is not None), int(dyn is not None), int(scl is not None), use_tau,
                                   mode, fbits(thr), fbits(thr * thr), fbits(1.0 / hw), fbits(self.eps),
                                   fbits(1.0 / 3.0)]))
-            w_rt.append(((x, y), [out.buffer_address(), nt, h0, hn, int(hn == nrow)]))
+            w_rt.append(((x, y), [out.buffer_address(), nt, h0, hn, int(hn == nrow), t * nt]))
         dram = [t for t in (hist_k, hist_v, taps, qscale, rscale, tau, self.sc) if t is not None]
         l1 = [q_src, k_src, v_src] + [d[0] for d in (k_dyn, v_dyn) if d is not None]
         r_ct = ttnn.TensorAccessorArgs(q_src).get_compile_time_args() + \
             ttnn.TensorAccessorArgs(taps).get_compile_time_args()
-        w_ct = ttnn.TensorAccessorArgs(self.QO).get_compile_time_args()
-        cores = _cores(self.coords)
+        w_ct = ttnn.TensorAccessorArgs(QO).get_compile_time_args()
+        cores = _cores(coords)
         K = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores, compile_time_args=ct, runtime_args=rt, config=cfg)
@@ -110,11 +131,14 @@ class InkPrep:
             K("ink_prep_reader.cpp", r_ct, r_rt, ttnn.ReaderConfigDescriptor()),
             K("ink_prep_writer.cpp", w_ct, w_rt, ttnn.WriterConfigDescriptor()),
             K("ink_prep_compute.cpp", [], c_rt, self.ccfg),
-        ], cbs=self.cbs)
+        ], cbs=self.cbs if ntok == 1 else [ttnn.CBDescriptor(total_size=c.total_size, core_ranges=cores,
+                                                             format_descriptors=list(c.format_descriptors))
+                                           for c in self.cbs],
+            semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0)] if ntok > 1 else [])
         seen, ins = set(), []
         for t in l1 + dram:
             if id(t) not in seen:
                 seen.add(id(t))
                 ins.append(t)
-        ttnn.generic_op(ins + [self.QO, self.RO, self.KO, self.VO], prog)
-        return self.QO, self.RO, self.KO, self.VO
+        ttnn.generic_op(ins + [QO, RO, KO, VO], prog)
+        return QO, RO, KO, VO

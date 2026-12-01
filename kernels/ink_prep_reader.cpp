@@ -10,7 +10,12 @@
 // RT: 0 src, 1 soff, 2 nrow, 3 hw, 4 nt, 5 conv, 6 hist, 7 hoff, 8 taps, 9 toff, 10 dyn, 11 dsrc, 12 doff,
 //     13 scale, 14 scale addr, 15 tau, 16 tau addr, 17 sc addr, 18 first head, 19 heads (a role may be split
 //     over cores by heads: rows outside [h0, h0 + hn) stay zero), 20 source row (q / k / v from rows 0 / 1 / 2 when
-//     their linear inputs were packed into the rows of one tile)
+//     their linear inputs were packed into the rows of one tile), 21 token t of a multi-token (verify) step, 22 this
+//     core writes the history (the last token's cores), 23 source row step between tokens, 24 tokens T, 25 / 26 NoC x,
+//     y of the history-writing core of this role / head range (other tokens' cores count up its semaphore 0 once
+//     they have read the history; it waits for T - 1 before writing). Token t's conv lags l <= t come from source
+//     row srow - l * rowstep (the block's earlier tokens), lags > t from history row l - t; the new history
+//     (rows 1..3 = lags 0..2 of the last token) is written by the last token's cores.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -95,6 +100,19 @@ void kernel_main() {
         for (uint32_t i = 0; i < 4 * nt; ++i) {
             noc.async_read(sT, ctp, TB, {.page_id = toff + i}, {.offset_bytes = i * TB});
         }
+        const uint32_t tok = get_arg_val<uint32_t>(21), whist = get_arg_val<uint32_t>(22);
+        const uint32_t rstep = get_arg_val<uint32_t>(23), ntok = get_arg_val<uint32_t>(24);
+        ch.reserve_back(3 * nt);
+        const uint32_t hb = ch.get_write_ptr();
+        zero(hb, 3 * nt * TB);
+        for (uint32_t l = 1; l <= 3 && l <= tok; ++l) {  // lags inside the block: earlier tokens' source rows
+            for (uint32_t h = h0; h < h0 + hn; ++h)
+                for (uint32_t d = 0; d < nt; ++d)
+                    for (uint32_t f = 0; f < 2; ++f)
+                        noc.async_read(sSrc, ch, 32, {.page_id = soff + h * nt + d,
+                                                      .offset_bytes = face_off(srow - l * rstep, f)},
+                                       {.offset_bytes = ((l - 1) * nt + d) * TB + face_off(h, f)});
+        }
         // history rows (pairs 0-1 and 2-3 of each face, 128 bytes per (h, d, f)) -> scratch
         cscr.reserve_back(4);
         const uint32_t sb = cscr.get_write_ptr();
@@ -109,27 +127,30 @@ void kernel_main() {
                 }
             }
         }
-        noc.async_read_barrier();  // also lag 0 (cx) and the taps
-        ch.reserve_back(3 * nt);
-        const uint32_t hb = ch.get_write_ptr();
-        zero(hb, 3 * nt * TB);
+        noc.async_read_barrier();  // also lag 0 (cx), the block's lags and the taps
+        if (ntok > 1 && !whist) {  // the history is read: the writing core may overwrite it
+            noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(25), get_arg_val<uint32_t>(26), get_semaphore(0)), 1);
+            noc_async_atomic_barrier();
+        }
         for (uint32_t h = h0; h < h0 + hn; ++h) {
             for (uint32_t d = 0; d < nt; ++d) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     const uint32_t o = sb + ((h * nt + d) * 2 + f) * 128;
-                    copy32(hb + (0 * nt + d) * TB + face_off(h, f), o + 32);  // lag 1 = hist row 1
-                    copy32(hb + (1 * nt + d) * TB + face_off(h, f), o + 64);  // lag 2 = row 2
-                    copy32(hb + (2 * nt + d) * TB + face_off(h, f), o + 96);  // lag 3 = row 3
+                    for (uint32_t l = tok + 1; l <= 3; ++l)  // lag l > tok = history row l - tok
+                        copy32(hb + ((l - 1) * nt + d) * TB + face_off(h, f), o + 32 * (l - tok));
                     // new history: row 0 = 0, row 1 = lag 0, row 2 = lag 1, row 3 = lag 2
                     volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(o);
                     for (uint32_t i = 0; i < 8; ++i) z[i] = 0;
-                    copy32(o + 96, o + 64);
-                    copy32(o + 64, o + 32);
+                    copy32(o + 96, hb + (1 * nt + d) * TB + face_off(h, f));
+                    copy32(o + 64, hb + (0 * nt + d) * TB + face_off(h, f));
                     copy32(o + 32, xb + d * TB + face_off(h, f));
                 }
             }
         }
+        if (whist && ntok > 1)  // every other token's core has read the old history
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), ntok - 1);
         for (uint32_t h = h0; h < h0 + hn; ++h) {
+            if (!whist) break;
             for (uint32_t d = 0; d < nt; ++d) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     const uint32_t o = ((h * nt + d) * 2 + f) * 128;
