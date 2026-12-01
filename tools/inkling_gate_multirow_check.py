@@ -43,6 +43,9 @@ def main():
             gate.multi(hm, mm, Ds, FGs, [out] * 3, [0, 1, 2], ntok=T, rstep=3)
             got3 = g(out)[0, 0]
             ok3 = all(torch.equal(got3[t * 3 + r], want3[t][r]) for t in range(T) for r in range(3))
+            if not ok3:
+                print("  3 gates max |d| (token, gate):", [[round((got3[t * 3 + r] - want3[t][r]).abs().max().item(), 3)
+                                                          for r in range(3)] for t in range(T)])
             gate.multi(hm, mm[:1], Ds[:1], FGs[:1], [out], [0], ntok=T)
             got1 = g(out)[0, 0]
             ok1 = all(torch.equal(got1[t], want1[t]) for t in range(T))

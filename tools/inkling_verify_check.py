@@ -35,6 +35,7 @@ def main():
             eng.snapshot_load()
             want = [eng.step(t) for t in toks]
             eng.snapshot_load()
+            eng.set_slots(0, 1)  # read the decode history (slot 0), write the token histories to slots 1..
             got = eng.verify(toks)
             eng.pos = p0 + T
             for t in range(T):

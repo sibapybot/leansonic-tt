@@ -13,6 +13,8 @@ import os
 import sys
 import time
 
+import torch
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tools.inkling_spec_accept import PROMPTS  # noqa: E402
 
@@ -31,13 +33,18 @@ def main():
     ap.add_argument("--fast", action="store_true",
                     help="pipelined cycles: the draft writes the verify tokens on the device, one read per cycle, the "
                          "next cycle's inputs prepared for every kept count while the device runs")
+    ap.add_argument("--policy", action="store_true",
+                    help="per cycle the best of the suffix (n-gram) drafter and DSpark at depth 1..3 (implies --fast)")
     a = ap.parse_args()
+    if a.policy:
+        a.fast, a.k = True, 3
     import ttnn
     from transformers import AutoTokenizer
 
     from leansonic_tt.inkling.chat import encode
     from leansonic_tt.inkling.draft import Draft
     from leansonic_tt.inkling.engine import Engine
+    from leansonic_tt.inkling.spec_policy import DraftPolicy, SuffixDrafter
     from leansonic_tt.paths import CACHE, MODEL_DIR
     tok = AutoTokenizer.from_pretrained(MODEL_DIR)
     K, T = a.k, a.k + 1
@@ -47,16 +54,20 @@ def main():
         eng = Engine(dev, MODEL_DIR, CACHE, max_seq=8192, log=lambda *_: None, prefill=False)
         dr = Draft(eng)
         eng.set_feature_apps(dr.visits)
-        eng.init_verify((T,))
+        eng.init_verify(tuple(range(2, K + 2)) if a.policy else (T,))
         dr.write_commit_inputs(0, 1)  # compile the draft before any trace exists
         dr.commit(eng.FEATS)
         dr.write_inputs(0, 1)
-        dr.forward(K, out_tok=eng.TOK if a.fast else None)
+        depths = list(range(1, K + 1)) if a.policy else [K]
+        for k_ in depths:
+            dr.forward(k_, out_tok=eng.TOK if a.fast else None)
         ttnn.synchronize_device(dev)
         eng.capture()
         tr = {}
-        for name, fn in (("commit", lambda: dr.commit(eng.FEATS)),
-                         ("draft", lambda: dr.forward(K, out_tok=eng.TOK if a.fast else None))):
+        progs = [("commit", lambda: dr.commit(eng.FEATS))] + [
+            ("draft" if k_ == K else f"draft{k_}", lambda k_=k_: dr.forward(k_, out_tok=eng.TOK if a.fast else None))
+            for k_ in depths]
+        for name, fn in progs:
             tid = ttnn.begin_trace_capture(dev, cq_id=0)
             out = fn()
             ttnn.end_trace_capture(dev, tid, cq_id=0)
@@ -98,10 +109,58 @@ def main():
                     t = time.perf_counter()
                     prof[name] = prof.get(name, 0.0) + t - mark[0]
                     mark[0] = t
-            if a.fast:
+            if a.policy:
+                sd, pol = SuffixDrafter(), DraftPolicy(K=K)
+                sd.extend(ids)
+                nxt_in = dict(commit=[], dpos=dr.pos_host(p), vpos={T_: eng.verify_pos_host(p, T_) for T_ in range(2, K + 2)})
+                commit = False
+            while a.policy and len(spec) < a.new:
+                prop, _ = sd.propose(anchor, K)
+                src, k_ = pol.choose(len(prop))
+                T_ = k_ + 1
+                wbase = 1 + 4 * bank
+                ins = nxt_in["commit"] + nxt_in["vpos"][T_] + eng.slots_host(rslot, wbase)
+                if src == "suffix":
+                    drafts = prop[:k_]
+                    ids_ = torch.full((1, 32), eng.cfg.vocab_unpadded, dtype=torch.int32)
+                    ids_[0, :T_] = torch.tensor([anchor] + drafts, dtype=torch.int32)
+                    ins += [(eng.TOK, ttnn.from_torch(ids_, dtype=ttnn.uint32))]
+                else:
+                    ins += nxt_in["dpos"] + dr.tok_host(anchor)
+                dr.put(ins)
+                if commit:
+                    run("commit")
+                if src == "dspark":
+                    run("draft" if k_ == K else f"draft{k_}")
+                ttnn.execute_trace(dev, eng.vtraces[T_][0], cq_id=0, blocking=False)
+                cand = [dict(commit=dr.commit_host(p, kp + 1), dpos=dr.pos_host(p + kp + 1),
+                             vpos={t2: eng.verify_pos_host(p + kp + 1, t2) for t2 in range(2, K + 2)})
+                        for kp in range(T_)]
+                if src == "dspark":
+                    drafts = ttnn.to_torch(eng.TOK).flatten()[1:T_].tolist()
+                rows = eng.read_topk(eng.vtraces[T_][1], T_)
+                kept = 0
+                while kept < k_ and greedy(*rows[kept]) == drafts[kept]:
+                    kept += 1
+                pol.update(src, k_, kept)
+                key = f"{src}{k_}"
+                tot.setdefault("choice", {}).setdefault(key, [0, 0])
+                tot["choice"][key][0] += 1
+                tot["choice"][key][1] += kept + 1
+                if prop:
+                    tot["suffix_avail"] = tot.get("suffix_avail", 0) + 1
+                sd.extend([anchor] + drafts[:kept])
+                spec += [anchor] + drafts[:kept]
+                anchor = greedy(*rows[kept])
+                p += kept + 1
+                rslot, bank = wbase + kept, 1 - bank
+                nxt_in, commit = cand[kept], True
+                tot["cycles"] += 1
+                tot[src] = tot.get(src, 0) + 1
+            if a.fast and not a.policy:
                 pending = dr.pos_host(p) + eng.verify_pos_host(p, T)  # the first cycle: nothing to commit
                 commit = False
-            while a.fast and len(spec) < a.new:
+            while a.fast and not a.policy and len(spec) < a.new:
                 wbase = 1 + 4 * bank
                 dr.put(pending + dr.tok_host(anchor) + eng.slots_host(rslot, wbase))
                 if commit:
@@ -163,7 +222,11 @@ def main():
     finally:
         ttnn.close_device(dev)
     pt, st_ = tot["plain_n"] / tot["plain_t"], tot["spec_n"] / tot["spec_t"]
-    print(f"plain greedy: {pt:.1f} tok/s; speculative k={K}: {st_:.1f} tok/s ({st_ / pt:.2f}x), "
+    if a.policy:
+        print(f"policy cycles: dspark {tot.get('dspark', 0)}, suffix {tot.get('suffix', 0)}, suffix proposals "
+              f"{tot.get('suffix_avail', 0)}; tokens per cycle by choice: "
+              + ", ".join(f"{k} {v[0]}x {v[1] / v[0]:.2f}" for k, v in sorted(tot["choice"].items())))
+    print(f"plain greedy: {pt:.1f} tok/s; speculative {'policy' if a.policy else f'k={K}'}: {st_:.1f} tok/s ({st_ / pt:.2f}x), "
           f"{tot['spec_n'] / tot['cycles']:.2f} tokens per cycle, outputs equal {tot['same']}/{a.prompts}")
 
 

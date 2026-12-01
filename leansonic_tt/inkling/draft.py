@@ -168,7 +168,7 @@ class Draft:
         self.ck_hi = _ck(ttnn.MathFidelity.HiFi4)
         self.dbg = None  # a list: forward() appends each depth's intermediates (untraced checks)
         self.sdpa_cfg = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=(8, 8), exp_approx_mode=False,
-                                               q_chunk_size=32, k_chunk_size=128)
+                                               q_chunk_size=32, k_chunk_size=64)  # 64: L1 room for verify
 
     # ---------------------------------------------------------------------------------------------- helpers
     def _lin(self, lin):

@@ -786,9 +786,10 @@ class Engine(PrefillMixin):
         o = self.attention(d, st, q_in, k_in, v_in, sc, rows)
         fused = self.dbg is None
         if fused:
-            rb, ob = self.cvbuf[(2 * a) % 3], self.cvbuf[(2 * a + 1) % 3]
+            cvb = self.cvbuf if self.ntok == 1 else self.cvbuf_m
+            rb, ob = cvb[(2 * a) % 3], cvb[(2 * a + 1) % 3]
             if a == c.loop_start - 1:
-                ob = self.cvpre
+                ob = self.cvpre if self.ntok == 1 else self.cvpre_m
             res = self.cvk(o, st["ha"], d["ta"], None if c.boundary(i) else h, rb, ntok=self.ntok,
                            acc=self.ACC if self.ntok > 1 else None)
             if c.boundary(i):
@@ -839,7 +840,9 @@ class Engine(PrefillMixin):
         H = c.hidden
         self.verify_widths = tuple(widths)
         self.ares.alloc_multi()
-        self.msgbuf_m = [self.ares.zbuf() for _ in range(4)]  # L1: rows are written
+        self.msgbuf_m = [self.ares.zbuf() for _ in range(4)]  # L1: rows are written (DRAM row writes race)
+        self.cvbuf_m = [self.ares.zbuf() for _ in range(3)]  # the convs' outputs of a verify step (rows, L1)
+        self.cvpre_m = self.ares.zbuf()
         self.ROWT = []  # row t -> row 0
         for t in range(4):
             m = torch.zeros(1, 1, 32, 32)

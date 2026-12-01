@@ -79,7 +79,7 @@ class InkAres:
     def alloc_multi(self):
         """Buffers of verify steps (before any trace capture): 4 L1 outputs (rows), the partials, the shift tiles."""
         if self.AIm is None:
-            self.AIm = [self.zbuf() for _ in range(4)]
+            self.AIm = [self.zbuf() for _ in range(4)]  # L1: concurrent 32-byte row writes into DRAM race
             self._multi_consts()
 
     def set_sharded(self, mem):
@@ -177,7 +177,8 @@ class InkAres:
         """sharded: XN into the set_sharded() buffers (only with norm weights); outs: output buffers (default the
         persistent AI buffers; up to 4 queries with outs).
         ntok > 1 (a verify step): token t = row t of x; NB / tout [1, 1, ntok * 32, H] with token t's block matrix
-        in tile row t; results in row t of the outputs (only that row is written: outputs must be in L1)."""
+        in tile row t; results in row t of the outputs (only that row is written: outputs must be in L1; in DRAM,
+        cores writing neighbouring 32-byte rows of one 64-byte unit overwrite each other)."""
         assert nb < 5 and (tout is None or nq == 1) and (not sharded or (lns and nq == 1))
         assert nq <= (4 if outs is not None else 3)
         if outs is None:
