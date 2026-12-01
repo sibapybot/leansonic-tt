@@ -72,11 +72,13 @@ class InkPrep:
                                memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _out(self, T):
-        if T not in self.outs:
+        """Outputs of T tokens: one shared set of 4 token tile rows for every T > 1 (L1 is at the edge; the
+        attention takes 1, 2 or 4 tokens, the KV writer reads the first T)."""
+        key = 1 if T == 1 else 4
+        if key not in self.outs:
             z, HD, DR = self.zt, self.HD, self.DR
-            n = 4 if T == 3 else T  # the attention takes 1, 2 or 4 tokens: 3 tokens get a 4th (unused) tile row
-            self.outs[T] = (z(n * 32, HD), z(n * 32, DR), z(n * 32, HD), z(n * 32, HD))
-        return self.outs[T]
+            self.outs[key] = (z(key * 32, HD), z(key * 32, DR), z(key * 32, HD), z(key * 32, HD))
+        return self.outs[key]
 
     def __call__(self, q_src, q_off, r_off, k_src, k_off, v_src, v_off, hist_k, hk_off, hist_v, hv_off, taps,
                  qscale, rscale, tau=None, k_dyn=None, v_dyn=None, rows=(0, 0, 0), ntok=1, rstep=1, acc=None,

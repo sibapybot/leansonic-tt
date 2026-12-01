@@ -411,12 +411,19 @@ class PrefillMixin:
         c = self.cfg
         pc = self.p_consts()
         h, B, a = self.P_X0, None, 0
+        fapps = self.feat_apps if getattr(self, "PFH", None) is not None else ()
+        layer = self.p_layer
+
+        def p_layer(a, h, *args):  # the draft's features: h entering these applications (every row)
+            if a in fapps:
+                ttnn.copy(h, self.PFH[list(fapps).index(a)])
+            return layer(a, h, *args)
         for _ in range(c.loop_start):
-            h, B = self.p_layer(a, h, B, pc)
+            h, B = p_layer(a, h, B, pc)
             a += 1
         pre = (h, B)
         for _ in range(c.n_loop):
-            h, B = self.p_layer(a, h, B, pc)
+            h, B = p_layer(a, h, B, pc)
             a += 1
         for _ in range(1, c.passes):
             NM = ttnn.concat([ttnn.slice(B, (0, 2, 0, 0), (1, 3, T, c.hidden), memory_config=PL), self.rmsu(h)],
@@ -424,15 +431,17 @@ class PrefillMixin:
             h, B = pre
             for j in range(c.n_loop):
                 msgs = [self.p_attn_res(q, NM) for q in self.layers[c.loop_start + j]["p_qmsg"]]
-                h, B = self.p_layer(a, h, B, pc, msgs)
+                h, B = p_layer(a, h, B, pc, msgs)
                 a += 1
         for _ in range(c.loop_end, c.n_layers):
-            h, B = self.p_layer(a, h, B, pc)
+            h, B = p_layer(a, h, B, pc)
             a += 1
         if not logits:
             return None
         f = self.p_attn_res(self.p_qf, self.p_stack(B, self.rmsu(h)))
         f = ttnn.rms_norm(f, weight=self.lnf, epsilon=c.eps, memory_config=PL)
+        if fapps:
+            ttnn.copy(f, self.PFH[-1])
         return self.head(self.mm(self.P_SEL, f))  # the last real row -> row 0
 
     # ------------------------------------------------------------------------------------------------ host side
@@ -486,6 +495,8 @@ class PrefillMixin:
                 ttnn.execute_trace(self.dev, tid, cq_id=0, blocking=False)
             else:
                 o = self.p_forward(want)
+            if getattr(self, "spec", None) is not None:  # the chunk's rows into the draft's context
+                self.spec.commit_prefill(self.pos, len(chunk))
             self.pos += len(chunk)
             if want:
                 out = self.read_topk(o)

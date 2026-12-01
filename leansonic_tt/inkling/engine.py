@@ -120,6 +120,7 @@ class Engine(PrefillMixin):
         self.feat_apps = None
         self.FEATS = None
         self.ntok = 1  # tokens of the step being built (> 1: a speculative verify step, init_verify)
+        self.spec = None  # a SpecDecoder (spec.py): prefill chunks are committed to its draft
         self.vtraces = {}
 
     # ------------------------------------------------------------------------------------------------ helpers
@@ -529,12 +530,16 @@ class Engine(PrefillMixin):
             for k, t in sn.items():
                 ttnn.copy(st[k], t)
         self.snap_pos = self.pos
+        if self.spec is not None:
+            self.spec.snapshot_save()
 
     def snapshot_load(self):
         for st, sn in zip(self.state, self.snap):
             for k, t in sn.items():
                 ttnn.copy(t, st[k])
         self.pos = self.snap_pos
+        if self.spec is not None:
+            self.spec.snapshot_load()
 
     # ------------------------------------------------------------------------------------------------ pieces
     def rmsu(self, x):
@@ -788,10 +793,9 @@ class Engine(PrefillMixin):
         o = self.attention(d, st, q_in, k_in, v_in, sc, rows)
         fused = self.dbg is None
         if fused:
-            cvb = self.cvbuf if self.ntok == 1 else self.cvbuf_m
-            rb, ob = cvb[(2 * a) % 3], cvb[(2 * a + 1) % 3]
+            rb, ob = self.cvbuf[(2 * a) % 3], self.cvbuf[(2 * a + 1) % 3]
             if a == c.loop_start - 1:
-                ob = self.cvpre if self.ntok == 1 else self.cvpre_m
+                ob = self.cvpre
             res = self.cvk(o, st["ha"], d["ta"], None if c.boundary(i) else h, rb, ntok=self.ntok,
                            acc=self.ACC if self.ntok > 1 else None, bank=st.get("ha_b") if self.ntok > 1 else None)
             if c.boundary(i):
@@ -843,8 +847,7 @@ class Engine(PrefillMixin):
         self.verify_widths = tuple(widths)
         self.ares.alloc_multi()
         self.msgbuf_m = [self.ares.zbuf() for _ in range(4)]  # L1: rows are written (DRAM row writes race)
-        self.cvbuf_m = [self.ares.zbuf() for _ in range(3)]  # the convs' outputs of a verify step (rows, L1)
-        self.cvpre_m = self.ares.zbuf()
+
         self.ROWT = []  # row t -> row 0
         for t in range(4):
             m = torch.zeros(1, 1, 32, 32)
@@ -949,7 +952,9 @@ class Engine(PrefillMixin):
         self.feat_apps = list(apps)
         self.FEATS = self.tt(torch.zeros(1, 1, 32, (len(apps) + 1) * self.cfg.hidden))
         # copies at the visit (the step's h buffers rotate and are overwritten before the end)
-        self.FH = [self.tt(torch.zeros(1, 1, 32, self.cfg.hidden), mem=L1) for _ in apps]
+        self.FH = [self.tt(torch.zeros(1, 1, 32, self.cfg.hidden)) for _ in apps]  # DRAM: L1 is at the edge
+        if self.has_prefill:  # the prefill steps' features, every row (Engine.prefill commits them, see spec.py)
+            self.PFH = [self.tt(torch.zeros(1, 1, PT, self.cfg.hidden)) for _ in range(len(apps) + 1)]
 
     def forward(self, logits=True):
         sc = self.step_consts()
@@ -961,7 +966,7 @@ class Engine(PrefillMixin):
                 self.hdbg.append(ttnn.to_torch(h).float()[0, 0, :4])
             if feats is not None and a in self.feat_apps:
                 fh = self.FH[len(feats)]
-                ttnn.copy(h if h.memory_config() == fh.memory_config() else ttnn.to_memory_config(h, L1), fh)
+                ttnn.copy(h if h.memory_config() == fh.memory_config() else ttnn.to_memory_config(h, DRAM), fh)
                 feats.append(fh)
             return layer(a, h, *args)
         self.layer = lay
@@ -1017,7 +1022,7 @@ class Engine(PrefillMixin):
         if self.dbg is None:
             f = self.ares(h, NB, nb, self.arQf, 1, self.arLNf, sharded=True, ntok=self.ntok)[1][0]
             if feats is not None:
-                ttnn.copy(ttnn.concat(feats + [ttnn.to_memory_config(f, L1)], dim=-1, memory_config=L1), self.FEATS)
+                ttnn.copy(ttnn.concat(feats + [ttnn.to_memory_config(f, DRAM)], dim=-1, memory_config=DRAM), self.FEATS)
         else:
             f = self.attn_res1(self.qf_row, self.stack(NB, nb, self.rmsu(h)), nb + 1)
             f = ttnn.rms_norm(f, weight=self.lnf, epsilon=c.eps, memory_config=L1)
@@ -1114,6 +1119,8 @@ class Engine(PrefillMixin):
                 self.traces[logits if kind == "decode" else ("prefill", logits, b)] = (tid, out)
         self.p_bucket = None
         self.reset()
+        if self.spec is not None:
+            self.spec.capture_draft()
         audit.note_device(self.dev)
 
     def step(self, token, logits=True, traced=True):

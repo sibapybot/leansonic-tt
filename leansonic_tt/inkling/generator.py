@@ -61,9 +61,12 @@ class InklingGenerator:
             self.last = e.prefill(todo, logits=True, progress=self.progress)
             self.seq += todo
         else:
+            spec = getattr(e, "spec", None)
             for k, t in enumerate(todo):
                 last = k == len(todo) - 1
-                out = e.step(t, logits=last)
+                out = e.step(t, logits=last or spec is not None)  # (the draft needs every step's features)
+                if spec is not None:
+                    spec.commit_step(e.pos - 1)
                 self.seq.append(t)
                 if last:
                     self.last = out
@@ -73,6 +76,23 @@ class InklingGenerator:
             self.snap_seq, self.snap_last = list(self.seq), self.last
         stats["t_prefill"] = time.perf_counter() - t0
         steps = 0
+        spec = getattr(e, "spec", None)
+        if spec is not None and sampler is None and row_cb is None and max_new > 0:  # greedy: speculative cycles
+            spec.set_history(self.seq)
+            out = []
+            try:
+                for tok in spec.generate(self.last, max_new, self.eos, stats):
+                    out.append(tok)
+                    steps += 1
+                    yield tok
+            finally:
+                self.seq += out[:-1] if out and out[-1] in self.eos else out
+                self.last = spec.last
+                if spec.unprocessed is not None:  # plain decoding processes every yielded non-eos token
+                    self.last = e.step(spec.unprocessed, logits=True)
+                    spec.commit_step(e.pos - 1)
+                stats["steps"] = steps
+            return
         try:
             for _ in range(max_new):
                 vals, tids = self.last
@@ -84,6 +104,8 @@ class InklingGenerator:
                 if tok in self.eos:
                     break
                 self.last = e.step(tok, logits=True)
+                if spec is not None:  # keep the draft's context complete for later greedy requests
+                    spec.commit_step(e.pos - 1)
                 self.seq.append(tok)
         finally:
             stats["steps"] = steps

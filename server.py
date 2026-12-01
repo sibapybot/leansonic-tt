@@ -196,6 +196,10 @@ class InklingBackend(Backend):
         t = time.perf_counter()
         self.eng = Engine(self.dev, MODEL_DIR, CACHE, max_seq=max_seq, log=log.info,
                           experts=env("INKLING_EXPERTS", "bfp4"))
+        if env("INKLING_SPEC", "0") == "1":  # greedy requests: speculative decoding (leansonic_tt/inkling/spec.py)
+            from leansonic_tt.inkling.spec import SpecDecoder
+            SpecDecoder(self.eng)
+            log.info("speculative decoding: on (greedy requests)")
         log.info(f"engine: {time.perf_counter() - t:.0f}s; trace capture ...")
         t = time.perf_counter()
         self.eng.capture()

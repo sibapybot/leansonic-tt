@@ -81,12 +81,11 @@ class InkAttention:
                                   memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def chunks(self, pos):
-        """Number of key chunks the kernel processes at this position (for the combine's npos)."""
+        """Key chunks before the sink at this position: the combine reads min(S, chunks) splits (chunk c goes to
+        split c mod S; split 0 also takes the sink chunk)."""
         C = self.C
         nn = min(pos + 1, self.R) if self.ring else pos + 1
-        n_norm = (nn + C - 1) // C
-        sb = (self.sink // C) * C
-        return n_norm + (1 if sb >= n_norm * C else 0)
+        return (nn + C - 1) // C
 
     def __call__(self, q, kc, vc, rel, sinkv, pos, npos, sink_page=0, nt=1, sink_step=1):
         """sink_page: the tile of sinkv whose row t holds token t's sink logits (e.g. a column tile of the linear

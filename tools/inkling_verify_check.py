@@ -23,14 +23,14 @@ def main():
         eng.init_verify((2, 3, 4))
         eng.capture()
         g = torch.Generator().manual_seed(0)
-        prompt = torch.randint(1000, 150000, (40,), generator=g).tolist()
-        eng.reset()
-        v = i = None
-        for t in prompt:
-            v, i = eng.step(t)
-        eng.snapshot_save()
-        p0 = eng.pos
-        for T in (2, 3, 4):
+        for plen, T in ((40, 2), (40, 3), (40, 4), (126, 4), (127, 2)):  # 126 / 127: across a 128-key chunk
+            prompt = torch.randint(1000, 150000, (plen,), generator=g).tolist()
+            eng.reset()
+            v = i = None
+            for t in prompt:
+                v, i = eng.step(t)
+            eng.snapshot_save()
+            p0 = eng.pos
             toks = [int(i[0])] + torch.randint(1000, 150000, (T - 1,), generator=g).tolist()
             eng.snapshot_load()
             want = [eng.step(t) for t in toks]
@@ -41,7 +41,7 @@ def main():
             for t in range(T):
                 (wv, wi), (gv, gi) = want[t], got[t]
                 same = torch.equal(wv, gv) and torch.equal(wi, gi)
-                print(f"T={T} token {t}: top-64 {'equal' if same else 'DIFFER'}; top-1 {int(wi[0])} / {int(gi[0])}; "
+                print(f"P0={p0} T={T} token {t}: top-64 {'equal' if same else 'DIFFER'}; top-1 {int(wi[0])} / {int(gi[0])}; "
                       f"max |d| {(wv - gv).abs().max():.4f}", flush=True)
         # traced times: decode step vs verify steps
         eng.snapshot_load()

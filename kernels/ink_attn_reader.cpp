@@ -6,7 +6,7 @@
 //   slot SINK (K = V = 0, never written): value = SINKV[h] (the per-token sink logit); everything else masked.
 // Values are in units of 1 / scale (the compute multiplies mask + QK^T by the softmax scale).
 // Chunks (C = CT * 32 keys): the n_norm chunks covering [0, ring ? min(P0 + 1, R) : P0 + 1), then the chunk of
-// SINK if it is not among them; split s takes a contiguous range of that list (as gqa_attn).
+// SINK if it is not among them; split s takes chunks s, s + S, .. and split 0 also the SINK chunk (last).
 // NT tokens (1, 2 or 4; a speculative verify step): token t is at position P0 + t and sees keys up to it.
 // Q rows: row h * NT + t = q head g * GH + h of token t; rows >= GH * NT fully masked (ignored downstream).
 //   Q    : [1, 1, NT * 32, HD] bf16 TILE (not pre-scaled), token t's heads in rows t * 32 + head
@@ -81,17 +81,20 @@ void kernel_main() {
     const uint32_t nn = RING ? (PL + 1 < R ? PL + 1 : R) : PL + 1;
     const uint32_t n_norm = (nn + C - 1) / C;
     constexpr uint32_t SBASE = (SINK / C) * C;
-    const uint32_t nch = n_norm + (SBASE >= n_norm * C ? 1 : 0);
-    const uint32_t base_n = nch / S, rem = nch % S;
-    const uint32_t c0 = s * base_n + (s < rem ? s : rem);
-    const uint32_t c1 = c0 + base_n + (s < rem ? 1 : 0);
+    // chunks of split s: s, s + S, .. < n_norm, then (split 0) the sink chunk when it is not among them. A fixed
+    // chunk -> split map: the extra chunks a verify step's later tokens need are fully masked for its earlier
+    // tokens and come after their real chunks, so each token's sums are those of a one-token step, bit for bit
+    const bool sink_extra = SBASE >= n_norm * C;
+    const uint32_t nreal = n_norm > s ? (n_norm - s + S - 1) / S : 0;
+    const uint32_t nloc = nreal + (s == 0 && sink_extra ? 1 : 0);
+    auto chunk_base = [&](uint32_t i) { return i < nreal ? (s + i * S) * C : SBASE; };
 
     CircularBuffer info(c_INFO);
     info.reserve_back(1);
     {
         volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr());
-        w[0] = c1 - c0;
-        w[1] = c0;
+        w[0] = nloc;
+        w[1] = 0;
         w[2] = P0;
     }
     info.push_back(1);
@@ -102,11 +105,11 @@ void kernel_main() {
     cst.reserve_back(2);
     noc.async_read(sCF, cst, 4096, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read(sCF, cst, 4096, {.page_id = 1}, {.offset_bytes = 4096});
-    const bool active = c1 > c0;
+    const bool active = nloc > 0;
     // the relative bias (+ the sink tile at the end) of this core's heads, when any of its chunks needs it
     bool need_rel = false;
-    for (uint32_t cc = c0; cc < c1; ++cc) {
-        const uint32_t base = cc < n_norm ? cc * C : SBASE;
+    for (uint32_t i = 0; i < nloc; ++i) {
+        const uint32_t base = chunk_base(i);
         if (RING || base + C + W > P0 + 1) need_rel = true;  // (P0: the first token reaches back furthest)
     }
     // only the face rows of this group's heads are read (32-byte runs): every core reading whole REL / Q tiles
@@ -163,8 +166,8 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* rel = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(rbase);
     volatile tt_l1_ptr uint16_t* sk = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(rbase + skoff);
     CircularBuffer ck(c_K), cv(c_V), cm(c_MASK);
-    for (uint32_t cc = c0; cc < c1; ++cc) {
-        const uint32_t base = cc < n_norm ? cc * C : SBASE;
+    for (uint32_t i = 0; i < nloc; ++i) {
+        const uint32_t base = chunk_base(i);
         ck.reserve_back(CT * HDT);
         for (uint32_t j = 0; j < CT; ++j) {
             const uint32_t t0 = (g * (BSL / 32) + (base + j * 32) / 32) * HDT;

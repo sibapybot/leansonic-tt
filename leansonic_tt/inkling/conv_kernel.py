@@ -33,7 +33,7 @@ class InkConv:
         self.cbs_t = lambda T: [_cbd(cores, 0, NT, bf), _cbd(cores, 1, NT * T, bf), _cbd(cores, 2, NT, bf),
                                 _cbd(cores, 3, NT * T, bf), _cbd(cores, 4, 3, bf), _cbd(cores, 5, 1, bf),
                                 _cbd(cores, 6, 1, bf), _cbd(cores, 16, 2, bf), _cbd(cores, 17, 2, bf),
-                                _cbd(cores, 7, 3 * NT + 1, bf)]
+                                _cbd(cores, 7, 3 * NT + 1, bf), _cbd(cores, 18, 1, bf)]  # 18: the staged out tile
         c = ttnn.ComputeConfigDescriptor()
         c.math_fidelity = ttnn.MathFidelity.HiFi4
         c.fp32_dest_acc_en = True
